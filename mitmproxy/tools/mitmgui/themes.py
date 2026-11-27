@@ -1520,3 +1520,13 @@ def load_stylesheet(theme_id: str) -> str:
 def apply_theme(app, theme_id: str) -> None:
     """Apply the given theme to a QApplication instance."""
     app.setStyleSheet(load_stylesheet(theme_id))
+
+
+def remove_tab_base_line(tabs) -> None:
+    """Remove the platform style's base line along a QTabWidget's tab bar.
+
+    QStyle paints ``PE_FrameTabBarBase`` in the palette's mid gray, which shows
+    up as a dark border above the tab labels. The theme QSS cannot target that
+    primitive, so switch it off; the tabs keep their own themed indicators.
+    """
+    tabs.tabBar().setDrawBase(False)

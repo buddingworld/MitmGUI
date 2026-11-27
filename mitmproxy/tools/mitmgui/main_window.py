@@ -2121,6 +2121,7 @@ class InspectorPanel(QWidget):
         else:
             self._tabs = QTabWidget(self)
         self._tabs.setTabPosition(QTabWidget.TabPosition.North)
+        themes.remove_tab_base_line(self._tabs)
 
         for label in tab_labels:
             if label == "WebView":
@@ -4401,6 +4402,7 @@ class NewSessionDialog(QDialog):
 
         # Tab widget (currently just Raw, extensible later)
         self._tab_widget = QTabWidget()
+        themes.remove_tab_base_line(self._tab_widget)
         layout.addWidget(self._tab_widget)
 
         # Raw tab
@@ -4599,6 +4601,7 @@ class LogsDialog(QDialog):
         layout = QVBoxLayout(self)
 
         self._tabs = QTabWidget()
+        themes.remove_tab_base_line(self._tabs)
         self._tables: dict[str, QTableWidget] = {}
         self._columns_rebalanced: set[str] = set()
         for category in self.LOG_CATEGORIES:
@@ -5179,6 +5182,7 @@ class ToolsDialog(QDialog):
 
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
+        themes.remove_tab_base_line(tabs)
         tabs.addTab(self._build_dns_tab(), "DNS")
         tabs.addTab(self._build_native_tab(), "Native2String")
         tabs.addTab(self._build_base64_tab(), "Base64")

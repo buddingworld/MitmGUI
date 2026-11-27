@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from mitmproxy.tools.mitmgui import themes
 from mitmproxy.tools.mitmgui.config import AppConfig
 from mitmproxy.tools.mitmgui.mcp_server import MCP_URL
 
@@ -81,6 +82,7 @@ class OptionsDialog(QDialog):
         layout = QVBoxLayout(self)
 
         tabs = QTabWidget()
+        themes.remove_tab_base_line(tabs)
         tabs.addTab(self._create_https_tab(), "HTTPS")
         tabs.addTab(self._create_connections_tab(), "Connections")
         tabs.addTab(self._create_gateway_tab(), "Gateway")
