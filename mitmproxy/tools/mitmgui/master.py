@@ -220,7 +220,7 @@ class _AutoRulesAddon:
         {
           "enabled": true,
           "item": "Request.Url" | "Request.Url.Path" | "Request.Url.QueryString"
-                  | "Request.Header" | "Request.Body"
+                  | "Request.Header" | "Request.Body" | "Request.SNI"
                   | "Response.Header" | "Response.Body",   # match location
           "match_type": "String" | "Regex",
           "match_value": "...",                            # match condition
@@ -243,7 +243,8 @@ class _AutoRulesAddon:
       ``Session_{timestamp}.txt`` once its response is available.
     - ``Replace`` rewrites the location selected by ``value.in``:
         value = {
-          "in": "Request.Url" | "Request.Headers" | "Request.Body"
+          "in": "Request.Url" | "Request.Headers" | "Request.SNI"
+                | "Request.Body"
                 | "Response.Headers" | "Response.Body"
                 | "WebSocket.C2S" | "WebSocket.S2C" | "WebSocket.Both",
           "type": "String" | "Regex",
@@ -258,6 +259,12 @@ class _AutoRulesAddon:
       For ``Request.Headers`` / ``Response.Headers`` the ``source`` is matched
       against the whole ``name: value`` header line, e.g. replacing
       ``cookie: 123`` with ``cookie1: 234``.
+      ``Request.SNI`` rewrites the SNI mitmproxy presents to the upstream
+      server: ``source`` is applied to the SNI the client sent in its
+      ClientHello and ``destination`` becomes the new name. Requests without
+      an SNI (plain HTTP, flows without a ClientHello) are left untouched. A
+      connection established with a different SNI is not reused; a fresh one
+      is opened with the new name.
     - ``Add`` adds a header when it is not already present, so the header only
       ever gains the pair — an existing one is left untouched.
         value = {
@@ -304,6 +311,21 @@ class _AutoRulesAddon:
     # ── Matching ──
 
     @staticmethod
+    def _request_sni(flow) -> str:
+        """The SNI text associated with a request, or "" when it has none.
+
+        Only TLS connections carry an SNI. Plain HTTP and flows without a
+        ClientHello (e.g. New Session replays) have none, and ``Request.SNI``
+        rules do not apply to them. An SNI replacement applied earlier in the
+        same pass wins, so chained rules see the updated value.
+        """
+        override = getattr(flow, "_auto_sni", None)
+        if override:
+            return override
+        client = getattr(flow, "client_conn", None)
+        return getattr(client, "sni", None) or ""
+
+    @staticmethod
     def _target_text(flow, item: str) -> str:
         """Return the text of ``item`` on a flow for matching purposes.
 
@@ -325,6 +347,8 @@ class _AutoRulesAddon:
             if not flow.request:
                 return ""
             return flow.request.path.partition("?")[2]
+        if item == "Request.SNI":
+            return _AutoRulesAddon._request_sni(flow)
         if item == "Request.Header":
             if not flow.request:
                 return ""
@@ -538,6 +562,19 @@ class _AutoRulesAddon:
             )
         if replace_in == "Request.Body":
             return self._apply_replace_to_body(flow.request, source, destination, rtype)
+        if replace_in == "Request.SNI":
+            if not flow.request:
+                return False
+            current = self._request_sni(flow)
+            if not current:
+                return False
+            new_sni = self._apply_replace_text(current, source, destination, rtype)
+            # An empty result cannot be presented as a target name, so such a
+            # rule is ignored rather than dropping the SNI silently.
+            if new_sni and new_sni != current:
+                flow._auto_sni = new_sni
+                return True
+            return False
         if replace_in == "Response.Headers":
             return bool(flow.response) and self._apply_replace_to_headers(
                 flow.response.headers, source, destination, rtype
@@ -873,6 +910,9 @@ class _AutoRulesAddon:
         if not isinstance(flow, http.HTTPFlow):
             return
         self._refresh_rules_if_changed()
+        # A replayed flow keeps the attributes of its previous run; drop a stale
+        # SNI pin so the rules below decide again from the current ClientHello.
+        flow._auto_sni = None
         # Make the h2/h3 :authority visible and replaceable as a Host header.
         self._materialize_h2_host_header(flow)
         # Response With / Response With File: return the configured payload
@@ -890,6 +930,7 @@ class _AutoRulesAddon:
                 "Request.Url",
                 "Request.Header",
                 "Request.Body",
+                "Request.SNI",
             ):
                 continue
             text = self._target_text(flow, rule.get("item", ""))
@@ -903,9 +944,10 @@ class _AutoRulesAddon:
                 break
         # Add rules targeting the request headers
         self._apply_add_matching(flow, {"Request.Headers"})
-        # Replace rules targeting the request side (URL / Request.*)
+        # Replace rules targeting the request side (URL / SNI / Request.*)
         self._apply_replace_matching(
-            flow, {"Request.Url", "URL", "Request.Headers", "Request.Body"}
+            flow,
+            {"Request.Url", "URL", "Request.Headers", "Request.Body", "Request.SNI"},
         )
 
     def response(self, flow) -> None:

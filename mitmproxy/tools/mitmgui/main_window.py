@@ -3529,6 +3529,7 @@ class AutoRuleDialog(QDialog):
         "Request.Url.QueryString",
         "Request.Header",
         "Request.Body",
+        "Request.SNI",
         "Response.Header",
         "Response.Body",
     ]
@@ -3541,6 +3542,7 @@ class AutoRuleDialog(QDialog):
         "Request.Url",
         "Request.Headers",
         "Request.Body",
+        "Request.SNI",
         "Response.Headers",
         "Response.Body",
         "WebSocket.C2S",

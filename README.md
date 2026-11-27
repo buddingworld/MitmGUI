@@ -35,6 +35,7 @@ MitmGUI 是基于 mitmproxy 内核构建的桌面抓包、调试和流量改写�
 - Auto Rules 的匹配位置（Item）中 `Request.Url` 是完整 URL（`https://host/path?query`），另有 `Request.Url.Path`（`/path`）和 `Request.Url.QueryString`（`query`）两个条目；Replace 的目标（In）里原来的 `URL` 已统一为 `Request.Url`，旧规则里的 `URL` 仍可正常读取。
 - Auto Rules 匹配 `Request.Header` / `Response.Header` 时，文本按 `name: value` 逐行给出（如 `Host: a.com`），与 Replace 在 Headers 上的匹配格式一致，可直接写整行。
 - Auto Rules 的 `Add` 动作在指定 `Request.Headers` / `Response.Headers` 中不存在该 `Key` 时补上 `Key: Value`，已存在时不覆盖。
+- Auto Rules 的 Item 与 Replace 的 In 新增 `Request.SNI`：匹配时取客户端 ClientHello 中的 SNI；Replace 时对这段 SNI 文本执行 Source → Destination，并把结果作为上游 TLS 握手使用的 SNI。纯 HTTP、New Session 重放等没有 SNI 的请求不匹配也不替换。已有连接如果使用其它 SNI 不会被复用，会新建连接。和 URL 改写一样，建议保持 `Lazy connections` 开启（默认），让规则在建立上游连接之前运行。
 - 编辑 GET 形式的请求包时不再自动加入 `Content-Length: 0`；用户自己写的 `Content-Length` 仍会被保留。
 - 右键 Copy - Session 仅在多个数据包之间插入 `======` 分割线，不再在末尾追加空行和分割线。
 - Ctrl+F 查找会话：`确认搜索` 两侧的 `←` / `→` 在匹配结果之间跳转（循环），搜索窗口不再自动关闭；在 `确认搜索` 上右键选择 `搜索并选中` 可一次性选中所有匹配会话。

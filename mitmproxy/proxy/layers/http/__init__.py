@@ -110,6 +110,11 @@ class GetHttpConnection(HttpCommand):
     via: server_spec.ServerSpec | None
     transport_protocol: TransportProtocol = "tcp"
     via_auth: tuple[str, str] | None = None
+    sni: str | None = None
+    """Explicit upstream SNI, overriding the one derived from the address.
+
+    An existing connection is only reused when it was established with the
+    same SNI, otherwise a new connection is opened so the name takes effect."""
 
     def __hash__(self):
         return id(self)
@@ -122,6 +127,7 @@ class GetHttpConnection(HttpCommand):
             and self.via == connection.via
             and self.via_auth == connection.via_auth
             and self.transport_protocol == connection.transport_protocol
+            and (self.sni is None or connection.sni == self.sni)
         )
 
 
@@ -792,6 +798,9 @@ class HttpStream(layer.Layer):
             self.flow.server_conn.via,
             self.flow.server_conn.transport_protocol,
             via_auth=self.flow.server_conn.via_auth,
+            # Addons (e.g. Auto Rules replacing Request.SNI) may have pinned a
+            # different SNI on the flow.
+            sni=getattr(self.flow, "_auto_sni", None),
         )
         if err:
             yield from self.handle_protocol_error(
@@ -1183,6 +1192,10 @@ class HttpLayer(layer.Layer):
                     )
                 else:
                     context.server.sni = event.address[0]
+                # An explicit SNI (e.g. from an Auto Rule replacing
+                # Request.SNI) wins over the name derived from the address.
+                if event.sni:
+                    context.server.sni = event.sni
                 if context.server.transport_protocol == "tcp":
                     stack /= tls.ServerTLSLayer(context)
                 elif context.server.transport_protocol == "udp":
