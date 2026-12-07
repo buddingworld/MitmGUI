@@ -40,21 +40,6 @@ EDITOR_COLORS: dict[str, tuple[str, str, str, str]] = {
     "pyqt_dark": ("#202124", "#E4E7EB", "#12507B", "#FFFFFF"),
 }
 
-# Editor fonts per theme for QScintilla widgets, mirroring the
-# QsciScintilla rule of each stylesheet.  Qt 6 resolves the QSS
-# "font-size: 13px" of the QsciScintilla rules to a 13 px pixel font and
-# applies it over any widget-level setFont() (QSS wins), so these values
-# are only a fallback for the "default" theme which has no stylesheet
-# (there the application font is used: point_size 0).
-# Format: (family, point_size)
-THEME_FONTS: dict[str, tuple[str, int]] = {
-    DEFAULT_THEME: ("Segoe UI", 0),
-    "ios": ("Segoe UI", 13),
-    "android": ("Segoe UI", 13),
-    "pyqt_light": ("Segoe UI", 13),
-    "pyqt_dark": ("Segoe UI", 13),
-}
-
 # ── iOS 26 ("Liquid Glass") inspired theme ──────────────────────────────────
 
 IOS_STYLESHEET = """

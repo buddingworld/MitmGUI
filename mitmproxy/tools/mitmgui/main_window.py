@@ -20,9 +20,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from PyQt6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QThread, pyqtSignal, QObject, QByteArray, QSortFilterProxyModel, QRegularExpression
-from PyQt6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QFont, QFontMetrics, QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPalette
+from PyQt6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPalette
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QAbstractScrollArea,
     QApplication,
     QCheckBox,
     QColorDialog,
@@ -32,6 +33,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -428,18 +430,6 @@ def _try_format_xml(content: bytes | None) -> str:
         return dom.toprettyxml(indent="  ")
     except Exception:
         return s
-
-
-def _format_hex(content: bytes | None) -> str:
-    if not content:
-        return ""
-    lines = []
-    for i in range(0, len(content), 16):
-        chunk = content[i : i + 16]
-        hex_part = " ".join(f"{b:02x}" for b in chunk)
-        ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
-        lines.append(f"{i:08x}  {hex_part:<48}  {ascii_part}")
-    return "\n".join(lines)
 
 
 def _format_headers(h: http.Headers, encoding: str = DEFAULT_ENCODING) -> str:
@@ -959,18 +949,13 @@ class _ScintillaTextEdit(QsciScintilla):
         self.setSelectionBackgroundColor(QColor(sel_bg))
         self.setSelectionForegroundColor(QColor(sel_fg))
         self.setCaretForegroundColor(QColor(fg))
-        family, size = themes.THEME_FONTS.get(
-            theme_id, themes.THEME_FONTS[themes.DEFAULT_THEME]
-        )
-        if size > 0:
-            font = QFont(family)
-            # The themed QSS also sets the QsciScintilla font and QSS wins
-            # over setFont(), so this point size only matters as a fallback
-            # when a theme's stylesheet does not override the font.
-            font.setPointSize(size)
-        else:
-            font = QFont(QApplication.font())
-        self.setFont(font)
+        # The editor text size must not depend on the theme.  QScintilla takes
+        # its style font from setFont() (not from the QSS), and the per-theme
+        # 13pt fonts made custom themes render ~75% larger than the default
+        # theme, so every theme uses the application font (the same base as
+        # the default theme).  Size is then controlled only by the persisted
+        # Ctrl+wheel zoom below, identically in every theme.
+        self.setFont(QFont(QApplication.font()))
         # Apply the persisted zoom level (absolute, so re-applying the theme
         # does not stack with the previous zoom).
         self.SendScintilla(
@@ -1344,6 +1329,916 @@ class _RawSearchBar(QWidget):
         else:
             count = text.count(pattern)
         self._count_btn.setText(f"Count:{count}")
+
+
+class _HexViewWidget(QAbstractScrollArea):
+    """Hex viewer/editor modelled on QHexEdit2.
+
+    Read-only until the panel enters edit/compose mode; editing then works
+    in the hex and ASCII columns, with the Insert key toggling between
+    overwrite (default) and insert mode.
+
+    PyQt6-QHexEdit ships no wheel for Python 3.14 on Windows (building it
+    from source needs qmake plus a C++ toolchain, neither of which the
+    runtime has), so the widget reproduces the part that matters here:
+    QHexEdit2's viewport-only rendering over an unformatted data buffer.
+
+    The view never formats the body into text.  It keeps a reference to the
+    raw ``bytes`` object and paints only the rows that are inside the
+    viewport, so a multi-gigabyte body opens instantly, costs no second
+    (text-sized) copy and never turns into a giant QScintilla document.
+    """
+
+    BYTES_PER_ROW = 16
+    _DEFAULT_PLACEHOLDER = "Select a session to view Hex"
+    # Formatting a selection into clipboard text is the one operation whose
+    # cost grows with the selection, so it is capped instead of freezing the
+    # GUI on an accidental Select All of a huge body.
+    _COPY_LIMIT = 16 * 1024 * 1024
+    _MIN_FONT_POINT_SIZE = 6
+    _MAX_FONT_POINT_SIZE = 40
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Hex view")
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
+
+        self._data: bytes | bytearray = b""
+        self._placeholder = self._DEFAULT_PLACEHOLDER
+        # Selection is [anchor, cursor]; anchor None (or equal to cursor)
+        # means nothing is selected.  The cursor may sit one past the last
+        # byte (offset == len) as the insertion point when appending.
+        self._cursor = 0
+        self._anchor: int | None = None
+        self._font_point_size = AppConfig().hex_font_size
+        self._font = QFont()
+        self._layout_busy = False
+
+        # Editing state: overwrite mode by default, like QHexEdit2; the
+        # Insert key toggles insert mode.  ``_area`` is the column the caret
+        # currently edits, ``_nibble`` the half of a hex byte.
+        self._editable = False
+        self._insert_mode = False
+        self._modified = False
+        self._area = "hex"
+        self._nibble = 0
+
+        # Go-to-offset prompt drawn over the viewport.  A child line edit
+        # keeps the window itself non-blocking, unlike a modal dialog.
+        self._goto_edit = QLineEdit(self.viewport())
+        self._goto_edit.setPlaceholderText("Offset (decimal or 0x hex)")
+        self._goto_edit.setFixedWidth(240)
+        self._goto_edit.hide()
+        self._goto_edit.returnPressed.connect(self._goto_offset)
+        self._goto_edit.installEventFilter(self)
+
+        self.verticalScrollBar().valueChanged.connect(self._on_scrolled)
+        self.horizontalScrollBar().valueChanged.connect(self._on_scrolled)
+
+        self._bg = QColor("#FFFFFF")
+        self._fg = QColor("#000000")
+        self._sel_bg = QColor("#308CC6")
+        self._sel_fg = QColor("#FFFFFF")
+        self._addr_fg = QColor("#000000")
+        self._separator = QColor("#000000")
+        self._caret_bg = QColor("#000000")
+        self.apply_theme(AppConfig().theme)
+
+    # ── theming and metrics ──
+
+    def apply_theme(self, theme_id: str) -> None:
+        """Follow the application theme, like the Scintilla editors do.
+
+        The hex view paints itself, so the QSS cannot colour it.
+        """
+        bg, fg, sel_bg, sel_fg = themes.EDITOR_COLORS.get(
+            theme_id, themes.EDITOR_COLORS[themes.DEFAULT_THEME]
+        )
+        self._bg = QColor(bg)
+        self._fg = QColor(fg)
+        self._sel_bg = QColor(sel_bg)
+        self._sel_fg = QColor(sel_fg)
+        # Address column and the separating rule are deliberately quieter
+        # than the data itself.
+        self._addr_fg = QColor(fg)
+        self._addr_fg.setAlpha(150)
+        self._separator = QColor(fg)
+        self._separator.setAlpha(45)
+        self._caret_bg = QColor(fg)
+        self._caret_bg.setAlpha(70)
+        self._apply_font()
+        self.viewport().update()
+
+    def _apply_font(self) -> None:
+        # A hex dump only lines up with a fixed-width font.
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setPointSize(self._font_point_size)
+        # Keep our own font object: the theme stylesheets set a (proportional)
+        # font on the widget when it is polished, and self.font() would then
+        # disagree with the metrics the columns are laid out with.  Painting
+        # and metrics both use this font, so the view is identical in every
+        # theme and the persisted point size is not overridden by the QSS.
+        self._font = font
+        self.setFont(font)
+        fm = QFontMetrics(font)
+        self._char_w = max(1, fm.horizontalAdvance("0"))
+        self._line_h = fm.height() + 4
+        self._ascent = fm.ascent()
+        self._pad_top = 2
+        self._update_layout()
+
+    def _update_layout(self) -> None:
+        """Recompute the column geometry and scroll ranges."""
+        self._addr_digits = max(8, len(f"{max(len(self._data) - 1, 0):X}"))
+        cw = self._char_w
+        self._x_addr = 6
+        self._addr_w = (self._addr_digits + 3) * cw
+        self._x_hex = self._x_addr + self._addr_w
+        # 16 byte cells of "XX " plus one gap between the two 8-byte halves.
+        self._hex_w = (self.BYTES_PER_ROW * 3 + 1) * cw
+        self._x_ascii = self._x_hex + self._hex_w + cw
+        self._ascii_w = self.BYTES_PER_ROW * cw
+        self._content_w = self._x_ascii + self._ascii_w + 8
+        self._update_scrollbars()
+
+    def _update_scrollbars(self) -> None:
+        if self._layout_busy:
+            return
+        self._layout_busy = True
+        try:
+            rows = self._row_count()
+            visible_rows = max(1, self.viewport().height() // self._line_h)
+            vbar = self.verticalScrollBar()
+            vbar.setPageStep(visible_rows)
+            vbar.setSingleStep(1)
+            vbar.setRange(0, max(0, rows - visible_rows))
+
+            viewport_w = max(1, self.viewport().width())
+            hbar = self.horizontalScrollBar()
+            hbar.setPageStep(viewport_w)
+            hbar.setSingleStep(self._char_w * 4)
+            hbar.setRange(0, max(0, self._content_w - viewport_w))
+        finally:
+            self._layout_busy = False
+
+    def _row_count(self) -> int:
+        return (len(self._data) + self.BYTES_PER_ROW - 1) // self.BYTES_PER_ROW
+
+    def _byte_x(self, col: int) -> int:
+        """Left edge of byte column ``col``, before horizontal scrolling."""
+        gap = self._char_w if col >= self.BYTES_PER_ROW // 2 else 0
+        return self._x_hex + col * 3 * self._char_w + gap
+
+    # ── content ──
+
+    def set_data(self, data: bytes | None) -> None:
+        """Show ``data`` without copying it (bytes are kept by reference)."""
+        if data is None:
+            self.clear()
+            return
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        if not data:
+            self.clear("(empty body)")
+            return
+        self._data = data
+        self._placeholder = ""
+        self._modified = False
+        self._cursor = 0
+        self._anchor = None
+        self._area = "hex"
+        self._nibble = 0
+        self._goto_edit.hide()
+        self.verticalScrollBar().setValue(0)
+        self.horizontalScrollBar().setValue(0)
+        self._update_layout()
+        self.viewport().update()
+
+    def clear(self, message: str | None = None) -> None:
+        """Drop the body and show a notice instead (e.g. "(empty body)")."""
+        self._data = b""
+        self._placeholder = message or self._DEFAULT_PLACEHOLDER
+        self._modified = False
+        self._cursor = 0
+        self._anchor = None
+        self._area = "hex"
+        self._nibble = 0
+        self._goto_edit.hide()
+        self.verticalScrollBar().setValue(0)
+        self.horizontalScrollBar().setValue(0)
+        self._update_layout()
+        self.viewport().update()
+
+    # ── editing ──
+
+    def set_editable(self, editable: bool) -> None:
+        """Allow typing into the hex / ASCII columns (edit and compose modes)."""
+        self._editable = editable
+        if not editable:
+            self._goto_edit.hide()
+        self.viewport().update()
+
+    def is_modified(self) -> bool:
+        return self._modified
+
+    def content(self) -> bytes:
+        """The current bytes, including edits."""
+        if isinstance(self._data, bytearray):
+            return bytes(self._data)
+        return self._data
+
+    def mark_saved(self) -> None:
+        """The edits have been written back to the flow."""
+        self._modified = False
+
+    def _ensure_mutable(self) -> bytearray:
+        # The buffer only becomes mutable (and is only copied) on the first
+        # real edit, so merely viewing a huge body never duplicates it.
+        if not isinstance(self._data, bytearray):
+            self._data = bytearray(self._data)
+        return self._data
+
+    def _after_edit(self) -> None:
+        self._modified = True
+        self._placeholder = ""
+        self._update_layout()
+        self._ensure_cursor_visible()
+        self.viewport().update()
+
+    def _delete_selection(self) -> bool:
+        """Remove the selected bytes; returns whether anything was removed."""
+        start, end = self._selection_bounds()
+        if end <= start:
+            return False
+        buf = self._ensure_mutable()
+        del buf[start:end]
+        self._anchor = None
+        self._cursor = min(start, len(buf))
+        self._nibble = 0
+        return True
+
+    def _type_hex_digit(self, digit: int) -> None:
+        """Type one hex digit at the caret (hex column)."""
+        buf = self._ensure_mutable()
+        replaced = self._delete_selection()
+        if replaced:
+            # Typing over a selection starts a fresh byte at the caret, as in
+            # a text editor, instead of also consuming the following byte.
+            buf.insert(self._cursor, digit << 4)
+            self._nibble = 1
+            self._after_edit()
+            return
+
+        n = len(buf)
+        if self._cursor >= n:
+            # Caret at the end of the buffer: append a new byte.
+            buf.append(digit << 4)
+            self._cursor = len(buf) - 1
+            self._nibble = 1
+        elif self._insert_mode:
+            if self._nibble == 1:
+                buf[self._cursor] = (buf[self._cursor] & 0xF0) | digit
+                self._cursor = min(self._cursor + 1, len(buf))
+                self._nibble = 0
+            else:
+                buf[self._cursor : self._cursor] = bytes([digit << 4])
+                self._nibble = 1
+        elif self._nibble == 0:
+            buf[self._cursor] = (digit << 4) | (buf[self._cursor] & 0x0F)
+            self._nibble = 1
+        else:
+            buf[self._cursor] = (buf[self._cursor] & 0xF0) | digit
+            self._cursor = min(self._cursor + 1, len(buf))
+            self._nibble = 0
+        self._after_edit()
+
+    def _type_ascii_text(self, text: str) -> None:
+        """Type text at the caret (ASCII column)."""
+        payload = text.encode("utf-8", errors="replace")
+        if not payload:
+            return
+        buf = self._ensure_mutable()
+        replaced = self._delete_selection()
+        n = len(buf)
+        if replaced or self._insert_mode or self._cursor >= n:
+            buf[self._cursor : self._cursor] = payload
+            self._cursor = min(self._cursor + len(payload), len(buf))
+        else:
+            end = self._cursor + len(payload)
+            if end <= n:
+                buf[self._cursor : end] = payload
+            else:
+                keep = n - self._cursor
+                buf[self._cursor : n] = payload[:keep]
+                buf.extend(payload[keep:])
+            self._cursor = min(end, len(buf))
+        self._nibble = 0
+        self._after_edit()
+
+    def _delete_forward(self) -> None:
+        if self._delete_selection():
+            self._after_edit()
+            return
+        if self._cursor >= len(self._data):
+            return
+        buf = self._ensure_mutable()
+        del buf[self._cursor]
+        self._after_edit()
+
+    def _delete_backward(self) -> None:
+        if self._delete_selection():
+            self._after_edit()
+            return
+        self._cursor = min(self._cursor, len(self._data))
+        if self._cursor <= 0:
+            return
+        buf = self._ensure_mutable()
+        del buf[self._cursor - 1]
+        self._cursor -= 1
+        self._nibble = 0
+        self._after_edit()
+
+    def _handle_edit_key(self, event) -> bool:
+        """Consume a key that edits the buffer; False leaves it untouched."""
+        if not self._editable:
+            return False
+        key = event.key()
+        if key == Qt.Key.Key_Insert:
+            self._insert_mode = not self._insert_mode
+            self.viewport().update()
+            return True
+        if key == Qt.Key.Key_Delete:
+            self._delete_forward()
+            return True
+        if key == Qt.Key.Key_Backspace:
+            self._delete_backward()
+            return True
+        if event.modifiers() & (
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+        ):
+            return False
+        text = event.text()
+        if not text or not text.isprintable():
+            return False
+        if self._area == "ascii":
+            self._type_ascii_text(text)
+            return True
+        if len(text) != 1:
+            return False
+        try:
+            digit = int(text, 16)
+        except ValueError:
+            return False
+        self._type_hex_digit(digit)
+        return True
+
+    # ── selection ──
+
+    def _selection_bounds(self) -> tuple[int, int]:
+        """[start, end) of the selection; both 0 when nothing is selected."""
+        if not self._data or self._anchor is None or self._anchor == self._cursor:
+            return (0, 0)
+        start = min(self._anchor, self._cursor)
+        end = max(self._anchor, self._cursor) + 1
+        return (start, min(end, len(self._data)))
+
+    def has_selection(self) -> bool:
+        start, end = self._selection_bounds()
+        return end > start
+
+    def select_all(self) -> None:
+        if not self._data:
+            return
+        self._anchor = 0
+        self._cursor = len(self._data) - 1
+        self.viewport().update()
+
+    def _move_to(self, offset: int, extend: bool) -> None:
+        if not self._data:
+            return
+        offset = min(max(int(offset), 0), len(self._data))
+        if extend:
+            if self._anchor is None:
+                self._anchor = self._cursor
+        else:
+            self._anchor = None
+        self._cursor = offset
+        self._nibble = 0
+        self._ensure_cursor_visible()
+        self.viewport().update()
+
+    def _ensure_cursor_visible(self) -> None:
+        if not self._data:
+            return
+        row = min(self._cursor // self.BYTES_PER_ROW, self._row_count() - 1)
+        vbar = self.verticalScrollBar()
+        visible = vbar.pageStep()
+        if row < vbar.value():
+            vbar.setValue(row)
+        elif row > vbar.value() + visible - 1:
+            vbar.setValue(row - visible + 1)
+
+        x = self._byte_x(self._cursor % self.BYTES_PER_ROW)
+        hbar = self.horizontalScrollBar()
+        if x < hbar.value():
+            hbar.setValue(x)
+        elif x + 3 * self._char_w > hbar.value() + self.viewport().width():
+            hbar.setValue(x + 3 * self._char_w - self.viewport().width())
+
+    def _hit_test(self, pos: QPoint) -> tuple[int, str, int]:
+        """Map a viewport position to (offset, area, nibble)."""
+        if not self._data:
+            return (0, "hex", 0)
+        x = pos.x() + self.horizontalScrollBar().value()
+        y = pos.y() + self.verticalScrollBar().value() * self._line_h
+        row = max(0, int(y // self._line_h))
+        area, nibble = "hex", 0
+        if self._x_hex <= x < self._x_hex + self._hex_w:
+            rel = x - self._x_hex
+            gap_start = (self.BYTES_PER_ROW // 2) * 3 * self._char_w
+            if rel >= gap_start + self._char_w:
+                rel -= self._char_w
+            cell = int(rel // self._char_w)
+            col = cell // 3
+            # The third character of a byte cell is its separating space;
+            # clicking it edits the low nibble.
+            nibble = 0 if cell % 3 == 0 else 1
+        elif self._x_ascii <= x < self._x_ascii + self._ascii_w:
+            col = int((x - self._x_ascii) // self._char_w)
+            area = "ascii"
+        elif x >= self._x_ascii + self._ascii_w:
+            col = self.BYTES_PER_ROW - 1
+        else:
+            col = 0
+        col = min(max(col, 0), self.BYTES_PER_ROW - 1)
+        offset = row * self.BYTES_PER_ROW + col
+        return (min(max(offset, 0), len(self._data) - 1), area, nibble)
+
+    # ── painting ──
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self.viewport())
+        self._paint(painter)
+
+    def _paint(self, painter: QPainter) -> None:
+        width = self.viewport().width()
+        height = self.viewport().height()
+        painter.fillRect(0, 0, width, height, self._bg)
+        painter.setFont(self._font)
+
+        if not self._data:
+            painter.setPen(self._addr_fg)
+            painter.drawText(
+                QRect(0, 0, width, height),
+                Qt.AlignmentFlag.AlignCenter,
+                self._placeholder,
+            )
+            return
+
+        h_off = self.horizontalScrollBar().value()
+        first_row = self.verticalScrollBar().value()
+        last_row = min(self._row_count(), first_row + height // self._line_h + 1)
+        sel_start, sel_end = self._selection_bounds()
+        cw = self._char_w
+        baseline = self._pad_top + self._ascent
+        half = self.BYTES_PER_ROW // 2
+
+        for row in range(first_row, last_row):
+            y = (row - first_row) * self._line_h
+            base = row * self.BYTES_PER_ROW
+            chunk = self._data[base : base + self.BYTES_PER_ROW]
+
+            painter.setPen(self._addr_fg)
+            painter.drawText(
+                self._x_addr - h_off,
+                y + baseline,
+                f"{base:0{self._addr_digits}X}",
+            )
+
+            if sel_end > base and sel_start < base + len(chunk):
+                self._paint_selected_row(
+                    painter, base, chunk, y, baseline, h_off, sel_start, sel_end
+                )
+            else:
+                # Fast path: no selection in this row, so both halves of the
+                # hex column can be drawn as whole strings.
+                painter.setPen(self._fg)
+                painter.drawText(
+                    self._x_hex - h_off,
+                    y + baseline,
+                    " ".join(f"{b:02X}" for b in chunk[:half]),
+                )
+                painter.drawText(
+                    self._x_hex - h_off + (half * 3 + 1) * cw,
+                    y + baseline,
+                    " ".join(f"{b:02X}" for b in chunk[half:]),
+                )
+                painter.drawText(
+                    self._x_ascii - h_off,
+                    y + baseline,
+                    self._ascii_text(chunk),
+                )
+
+            # Rule between the address column and the data.
+            sep_x = self._x_hex - h_off - 2 * cw
+            painter.setPen(self._separator)
+            painter.drawLine(sep_x, y, sep_x, y + self._line_h)
+
+        if self.hasFocus() and self._data:
+            if self._cursor < len(self._data):
+                row, col = divmod(self._cursor, self.BYTES_PER_ROW)
+            else:
+                # Caret parked at the end of the buffer (append position).
+                row, col = divmod(len(self._data), self.BYTES_PER_ROW)
+                if col == 0:
+                    row, col = max(row - 1, 0), self.BYTES_PER_ROW
+            if first_row <= row < first_row + height // self._line_h + 1:
+                if self._editable and self._area == "ascii":
+                    x = self._x_ascii + col * cw
+                    caret_w = cw
+                elif self._editable and col < self.BYTES_PER_ROW:
+                    # Highlight only the nibble that typing will change.
+                    x = self._byte_x(col) + self._nibble * cw
+                    caret_w = cw
+                else:
+                    if col < self.BYTES_PER_ROW:
+                        x = self._byte_x(col)
+                    else:
+                        x = self._x_hex + (self.BYTES_PER_ROW * 3 + 1) * cw
+                    caret_w = 2 * cw
+                x -= h_off
+                y = (row - first_row) * self._line_h + self._pad_top
+                painter.fillRect(
+                    QRect(x, y, caret_w, self._ascent + 2), self._caret_bg
+                )
+
+    def _paint_selected_row(
+        self,
+        painter: QPainter,
+        base: int,
+        chunk: bytes,
+        y: int,
+        baseline: int,
+        h_off: int,
+        sel_start: int,
+        sel_end: int,
+    ) -> None:
+        """Draw one row that overlaps the selection, highlighting the
+        selected bytes in both the hex and the ASCII columns."""
+        cw = self._char_w
+        i0 = max(sel_start - base, 0)
+        i1 = min(sel_end - base, len(chunk))
+        sel_y = y + self._pad_top
+        sel_h = self._line_h - self._pad_top
+        if i1 > i0:
+            x0 = self._byte_x(i0) - h_off
+            x1 = self._byte_x(i1 - 1) + 3 * cw - h_off
+            painter.fillRect(QRect(x0, sel_y, x1 - x0, sel_h), self._sel_bg)
+            ascii_x = self._x_ascii + i0 * cw - h_off
+            painter.fillRect(
+                QRect(ascii_x, sel_y, (i1 - i0) * cw, sel_h), self._sel_bg
+            )
+
+        for i, value in enumerate(chunk):
+            selected = sel_start <= base + i < sel_end
+            painter.setPen(self._sel_fg if selected else self._fg)
+            painter.drawText(
+                self._byte_x(i) - h_off, y + baseline, f"{value:02X}"
+            )
+            painter.drawText(
+                self._x_ascii + i * cw - h_off,
+                y + baseline,
+                chr(value) if 32 <= value < 127 else ".",
+            )
+
+    @staticmethod
+    def _ascii_text(chunk: bytes) -> str:
+        return "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+
+    # ── events ──
+
+    def viewportEvent(self, event) -> bool:
+        # The viewport is resized by QAbstractScrollArea when a scrollbar
+        # appears or disappears, so the ranges are refreshed here too.
+        if event.type() == QEvent.Type.Resize:
+            self._update_scrollbars()
+            self.viewport().update()
+        return super().viewportEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_layout()
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self.viewport().update()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.viewport().update()
+
+    def _on_scrolled(self, _value: int) -> None:
+        self.viewport().update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
+            offset, area, nibble = self._hit_test(event.position().toPoint())
+            self._area = area
+            self._nibble = nibble
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                # Extend from the caret even when nothing was selected yet.
+                if self._anchor is None:
+                    self._anchor = self._cursor
+                self._cursor = offset
+            else:
+                self._cursor = offset
+                self._anchor = offset
+            self._ensure_cursor_visible()
+            self.viewport().update()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton and self._data:
+            offset = self._hit_test(event.position().toPoint())[0]
+            if offset != self._cursor:
+                self._cursor = offset
+                self._ensure_cursor_visible()
+                self.viewport().update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        # A plain click (no drag) is a caret move, not an empty selection
+        # that would grey out the Copy actions.
+        if event.button() == Qt.MouseButton.LeftButton and self._anchor == self._cursor:
+            self._anchor = None
+            self.viewport().update()
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._data:
+            offset = self._hit_test(event.position().toPoint())[0]
+            row_start = (offset // self.BYTES_PER_ROW) * self.BYTES_PER_ROW
+            self._anchor = row_start
+            self._cursor = min(row_start + self.BYTES_PER_ROW - 1, len(self._data) - 1)
+            self._ensure_cursor_visible()
+            self.viewport().update()
+        super().mouseDoubleClickEvent(event)
+
+    def _shortcut_key_claimed(self, event) -> bool:
+        """Whether a key must be kept from the window's single-letter shortcuts.
+
+        While editing, printable keys must reach the view instead of being
+        eaten by shortcuts such as R = replay or E = compose; text input
+        widgets answer the same QShortcutOverride.
+        """
+        if not self._editable or not self.hasFocus():
+            return False
+        key = event.key()
+        if key in (Qt.Key.Key_Insert, Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            return True
+        if event.modifiers() & (
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+        ):
+            return False
+        text = event.text()
+        if not text or not text.isprintable():
+            return False
+        if self._area == "ascii":
+            return True
+        return len(text) == 1 and text in "0123456789abcdefABCDEF"
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ShortcutOverride and self._shortcut_key_claimed(
+            event
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.matches(QKeySequence.StandardKey.Copy):
+            self._copy_to_clipboard("hex")
+            return
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            self.select_all()
+            return
+        if self._handle_edit_key(event):
+            return
+        if not self._data:
+            super().keyPressEvent(event)
+            return
+
+        key = event.key()
+        ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if ctrl and key == Qt.Key.Key_G:
+            self.show_goto()
+            return
+        if ctrl and key == Qt.Key.Key_Home:
+            self._move_to(0, shift)
+            return
+        if ctrl and key == Qt.Key.Key_End:
+            # Editing allows the append position one past the last byte.
+            end = len(self._data) if self._editable else len(self._data) - 1
+            self._move_to(end, shift)
+            return
+
+        page = max(1, self.verticalScrollBar().pageStep())
+        step = {
+            Qt.Key.Key_Left: -1,
+            Qt.Key.Key_Right: 1,
+            Qt.Key.Key_Up: -self.BYTES_PER_ROW,
+            Qt.Key.Key_Down: self.BYTES_PER_ROW,
+            Qt.Key.Key_PageUp: -page * self.BYTES_PER_ROW,
+            Qt.Key.Key_PageDown: page * self.BYTES_PER_ROW,
+        }.get(key)
+        if step is not None:
+            self._move_to(self._cursor + step, shift)
+            return
+        if key == Qt.Key.Key_Home:
+            self._move_to(
+                (self._cursor // self.BYTES_PER_ROW) * self.BYTES_PER_ROW, shift
+            )
+            return
+        if key == Qt.Key.Key_End:
+            row_start = (self._cursor // self.BYTES_PER_ROW) * self.BYTES_PER_ROW
+            self._move_to(
+                min(row_start + self.BYTES_PER_ROW - 1, len(self._data) - 1), shift
+            )
+            return
+        super().keyPressEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            # Ctrl + wheel zooms, mirroring the Scintilla editors.
+            delta = event.angleDelta().y()
+            if delta:
+                self._zoom(1 if delta > 0 else -1)
+            event.accept()
+            return
+        angle = event.angleDelta()
+        if angle.x() and not angle.y():
+            hbar = self.horizontalScrollBar()
+            hbar.setValue(hbar.value() - angle.x())
+            event.accept()
+            return
+        vbar = self.verticalScrollBar()
+        if angle.y():
+            # One wheel notch is 120 units; scroll three text rows per notch.
+            vbar.setValue(vbar.value() - int(angle.y() / 120) * 3)
+        else:
+            # Trackpads report pixel deltas instead.
+            vbar.setValue(vbar.value() - int(event.pixelDelta().y() / self._line_h))
+        event.accept()
+
+    def _zoom(self, step: int) -> None:
+        size = min(
+            max(self._font_point_size + step, self._MIN_FONT_POINT_SIZE),
+            self._MAX_FONT_POINT_SIZE,
+        )
+        if size == self._font_point_size:
+            return
+        self._font_point_size = size
+        config = AppConfig()
+        config.hex_font_size = size
+        config.save()
+        self._apply_font()
+        self._ensure_cursor_visible()
+        self.viewport().update()
+
+    # ── go to offset ──
+
+    def show_goto(self) -> None:
+        if not self._data:
+            return
+        self._goto_edit.move(8, 8)
+        self._goto_edit.show()
+        self._goto_edit.raise_()
+        self._goto_edit.setFocus()
+        self._goto_edit.selectAll()
+
+    def _goto_offset(self) -> None:
+        text = self._goto_edit.text().strip().lower().replace("_", "")
+        if not text:
+            self._goto_edit.hide()
+            return
+        try:
+            if text.startswith("0x"):
+                offset = int(text[2:], 16)
+            elif text.startswith("$"):
+                offset = int(text[1:], 16)
+            elif any(c in "abcdef" for c in text):
+                offset = int(text, 16)
+            else:
+                offset = int(text, 10)
+        except ValueError:
+            # Keep the prompt open so the user can correct the offset.
+            return
+        self._goto_edit.hide()
+        self._move_to(offset, extend=False)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._goto_edit:
+            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self._goto_edit.hide()
+                return True
+            if event.type() == QEvent.Type.FocusOut:
+                self._goto_edit.hide()
+        return super().eventFilter(obj, event)
+
+    def contextMenuEvent(self, event) -> None:
+        self._build_context_menu().exec(event.globalPos())
+
+    def _build_context_menu(self) -> QMenu:
+        menu = QMenu(self)
+        has_selection = self.has_selection()
+        for label, enabled, slot in (
+            ("Copy Hex", has_selection, lambda: self._copy_to_clipboard("hex")),
+            ("Copy Text", has_selection, lambda: self._copy_to_clipboard("text")),
+        ):
+            action = menu.addAction(label)
+            action.setEnabled(enabled)
+            action.triggered.connect(slot)
+        menu.addSeparator()
+        select_all = menu.addAction("Select All")
+        select_all.setEnabled(bool(self._data))
+        select_all.triggered.connect(self.select_all)
+        goto = menu.addAction("Go to Offset...")
+        goto.setEnabled(bool(self._data))
+        goto.triggered.connect(self.show_goto)
+        save = menu.addAction("Save To File...")
+        save.setEnabled(bool(self._data))
+        save.triggered.connect(self._save_to_file)
+        menu.addSeparator()
+        insert_mode = menu.addAction("Insert Mode (Insert)")
+        insert_mode.setCheckable(True)
+        insert_mode.setChecked(self._insert_mode)
+        insert_mode.setEnabled(self._editable)
+        insert_mode.toggled.connect(self._set_insert_mode)
+        menu.addSeparator()
+        zoom_in = menu.addAction("Zoom In")
+        zoom_in.setEnabled(self._font_point_size < self._MAX_FONT_POINT_SIZE)
+        zoom_in.triggered.connect(lambda: self._zoom(1))
+        zoom_out = menu.addAction("Zoom Out")
+        zoom_out.setEnabled(self._font_point_size > self._MIN_FONT_POINT_SIZE)
+        zoom_out.triggered.connect(lambda: self._zoom(-1))
+        return menu
+
+    def _set_insert_mode(self, insert: bool) -> None:
+        self._insert_mode = bool(insert)
+
+    # ── clipboard / file ──
+
+    def _copy_to_clipboard(self, kind: str) -> None:
+        start, end = self._selection_bounds()
+        if end <= start:
+            return
+        size = end - start
+        if size > self._COPY_LIMIT:
+            QMessageBox.information(
+                self,
+                "Copy",
+                f"The selection is {_human_mb(size)}, larger than the "
+                f"{_human_mb(self._COPY_LIMIT)} limit for clipboard text. "
+                "Select a smaller range, or use Save To File.",
+            )
+            return
+        raw = bytes(memoryview(self._data)[start:end])
+        if kind == "text":
+            text = raw.decode("utf-8", errors="replace")
+        else:
+            # Insert one space between bytes and a newline every 16 bytes,
+            # all in C-level regex passes: a Select All of a few MB must not
+            # build millions of Python strings one at a time.
+            hexed = raw.hex().upper()
+            spaced = re.sub(r"([0-9A-F]{2})", r"\1 ", hexed).rstrip()
+            # 16 bytes fill exactly 47 characters; break after that many.
+            text = re.sub(r"(.{47}) ", r"\1\n", spaced)
+        QApplication.clipboard().setText(text)
+
+    def _save_to_file(self) -> None:
+        if not self._data:
+            return
+        start, end = self._selection_bounds()
+        if end <= start:
+            start, end = 0, len(self._data)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Hex Data", "body.bin", "All Files (*)"
+        )
+        if not path:
+            return
+        try:
+            # Written straight from the body's bytes: works for bodies far
+            # larger than anything that could be shown or copied as text.
+            with open(path, "wb") as f:
+                f.write(memoryview(self._data)[start:end])
+        except OSError as exc:
+            QMessageBox.warning(self, "Save Hex Data", f"Could not write {path}:\n{exc}")
 
 
 class _ImageViewWidget(QScrollArea):
@@ -2100,6 +2995,7 @@ class InspectorPanel(QWidget):
         self._image_widget: _ImageViewWidget | None = None
         self._web_view: QWebEngineView | None = None
         self._webforms_widget: _WebFormsWidget | None = None
+        self._hex_view: _HexViewWidget | None = None
         # Raw tab: the big-body guard replaces the editor with a notice.
         self._raw_guard: QLabel | None = None
         self._raw_editor: _ScintillaTextEdit | None = None
@@ -2138,6 +3034,11 @@ class InspectorPanel(QWidget):
             elif label == "JSON":
                 self._json_tree = _JsonTreeView()
                 self._tabs.addTab(self._json_tree, label)
+            elif label == "Hex":
+                # Virtualized viewer: huge bodies are painted on demand
+                # instead of being formatted into a Scintilla document.
+                self._hex_view = _HexViewWidget()
+                self._tabs.addTab(self._hex_view, label)
             elif label == "Raw":
                 widget = _ScintillaTextEdit(self)
                 widget.setPlaceholderText(f"Select a session to view {label}")
@@ -2186,27 +3087,50 @@ class InspectorPanel(QWidget):
         self._tabs.currentChanged.connect(self._on_tab_changed)
 
     def _on_tab_changed(self, index: int) -> None:
-        """Save outgoing request-panel edits, then lazily render the incoming
-        tab (big bodies are only formatted when their tab is shown)."""
-        if self._panel_type == "request" and self._current_flow:
+        """Save outgoing panel edits, then lazily render the incoming tab
+        (big bodies are only formatted when their tab is shown)."""
+        if self._current_flow:
             prev_idx = self._previous_tab_index
             if prev_idx >= 0 and prev_idx != index:
                 flow = self._current_flow
                 prev_tab = self._tabs.tabText(prev_idx)
 
-                # Save outgoing tab's edits — only when the panel is actually
-                # editable (edit_mode or compose_mode).  In read-only mode the
-                # Raw text matches the flow exactly; re-parsing it is
-                # unnecessary and can corrupt data when the view hasn't caught
-                # up yet.
-                raw_widget = self._text_widgets.get("Raw")
-                editable = raw_widget is not None and not raw_widget.isReadOnly()
+                # Hex edits live in the view until the tab is left; writing
+                # them back marks the text-based tabs stale, and the incoming
+                # tab below then re-reads the updated body.
+                if (
+                    prev_tab == "Hex"
+                    and self._hex_view is not None
+                    and self._hex_view.is_modified()
+                ):
+                    self.apply_hex_edits(flow)
 
-                if prev_tab == "WebForms" and self._webforms_widget and self._webforms_widget.is_modified():
-                    self.apply_webforms_edits(flow)
-                    self._sync_content_length_inspector(flow, is_request=True)
-                elif prev_tab == "Raw" and editable:
-                    self.apply_request_edits(flow)
+                if self._panel_type == "request":
+                    # Save outgoing tab's edits — only when the panel is actually
+                    # editable (edit_mode or compose_mode).  In read-only mode the
+                    # Raw text matches the flow exactly; re-parsing it is
+                    # unnecessary and can corrupt data when the view hasn't caught
+                    # up yet.
+                    raw_widget = self._text_widgets.get("Raw")
+                    editable = raw_widget is not None and not raw_widget.isReadOnly()
+
+                    if prev_tab == "WebForms" and self._webforms_widget and self._webforms_widget.is_modified():
+                        self.apply_webforms_edits(flow)
+                        self._sync_content_length_inspector(flow, is_request=True)
+                    elif prev_tab == "Raw" and editable:
+                        self.apply_request_edits(flow)
+                else:
+                    # Responses save their Raw edits on the same trigger, so
+                    # a later Hex edit cannot apply a buffer built from data
+                    # that predates the Raw changes.
+                    raw_widget = self._text_widgets.get("Raw")
+                    if (
+                        prev_tab == "Raw"
+                        and raw_widget is not None
+                        and not raw_widget.isReadOnly()
+                        and raw_widget.document().isModified()
+                    ):
+                        self.apply_response_edits(flow)
 
         self._previous_tab_index = index
 
@@ -2222,6 +3146,7 @@ class InspectorPanel(QWidget):
             "JSON",
             "WebView",
             "ImageView",
+            "Hex",
         ):
             return
         if self._panel_type == "request":
@@ -2249,7 +3174,8 @@ class InspectorPanel(QWidget):
             status_line = f"{req.method} {req.path} {req.http_version}"
             self.set_content("Headers", status_line + "\n" + _format_headers(req.headers, enc))
         elif tab_name == "Hex":
-            self.set_content("Hex", _format_hex(safe_content))
+            if self._hex_view:
+                self._hex_view.set_data(safe_content)
         elif tab_name == "JSON":
             self._render_json(safe_content, ct)
         elif tab_name == "XML":
@@ -2278,7 +3204,8 @@ class InspectorPanel(QWidget):
             status_line = f"{resp.http_version} {resp.status_code} {resp.reason}"
             self.set_content("Headers", status_line + "\n" + _format_headers(resp.headers, enc))
         elif tab_name == "Hex":
-            self.set_content("Hex", _format_hex(safe_content))
+            if self._hex_view:
+                self._hex_view.set_data(safe_content)
         elif tab_name == "JSON":
             self._render_json(safe_content, ct)
         elif tab_name == "XML":
@@ -2416,11 +3343,13 @@ class InspectorPanel(QWidget):
             w.document().setModified(False)
 
     def set_editable(self, editable: bool) -> None:
-        """Toggle read-only state for all text widgets and WebForms tables."""
+        """Toggle read-only state for all text widgets, Hex view and WebForms tables."""
         for w in self._text_widgets.values():
             w.setReadOnly(not editable)
         if self._webforms_widget:
             self._webforms_widget.set_editable(editable)
+        if self._hex_view:
+            self._hex_view.set_editable(editable)
 
     def show_convert_failure(self, message: str) -> None:
         """Report why a "Convert Selection" action did nothing."""
@@ -2447,7 +3376,8 @@ class InspectorPanel(QWidget):
             if self._json_tree:
                 self._json_tree.show_message("(no request)")
             self.set_content("XML", "")
-            self.set_content("Hex", "")
+            if self._hex_view:
+                self._hex_view.clear("(no request)")
             if self._webforms_widget:
                 self._webforms_widget.set_params([], [])
             self._stale_tabs.clear()
@@ -2548,11 +3478,43 @@ class InspectorPanel(QWidget):
         # early-return paths.
         if self._webforms_widget:
             self._webforms_widget.reset_modified()
+        # The query/body changed; every other content view still shows the
+        # pre-edit data.
+        self._stale_tabs.update({"Raw", "Headers", "XML", "JSON", "Hex"})
+
+    def apply_hex_edits(self, flow) -> None:
+        """Write Hex-tab edits back to the flow's message.
+
+        The Raw/XML/JSON/image tabs are only marked stale (and WebForms is
+        refreshed), so a huge body is never formatted into text just because
+        a byte was edited in the Hex view.
+        """
+        if self._hex_view is None or not self._hex_view.is_modified():
+            return
+        is_request = self._panel_type == "request"
+        msg = flow.request if is_request else flow.response
+        if msg is None:
+            return
+        msg.content = self._hex_view.content()
+        self._sync_content_length_inspector(flow, is_request=is_request)
+        self._hex_view.mark_saved()
+        stale = {"Raw", "Headers", "XML", "JSON"}
+        if is_request:
+            self._stale_tabs.update(stale)
+            self._populate_webforms(msg)
+        else:
+            self._stale_tabs.update(stale | {"ImageView", "WebView"})
 
     def apply_request_edits(self, flow) -> None:
-        """Apply user edits from Raw and WebForms tabs back to the flow's request."""
+        """Apply user edits from Hex, Raw and WebForms tabs back to the flow's request."""
         req = flow.request
         if not req:
+            return
+        if self._hex_view is not None and self._hex_view.is_modified():
+            # The Hex buffer is the newest body and Raw has not been
+            # regenerated from it yet; parsing the stale Raw text would
+            # silently revert the Hex edits.
+            self.apply_hex_edits(flow)
             return
         from mitmproxy.net.http.url import hostport
 
@@ -2687,12 +3649,19 @@ class InspectorPanel(QWidget):
         enc = self._encoding
         new_raw = _format_request_raw(flow, enc)
         self.set_content("Raw", new_raw)
+        # The other content views still hold the pre-edit request.
+        self._stale_tabs.update({"Hex", "Headers", "XML", "JSON"})
 
         # ── 4. Refresh WebForms ──
         self._populate_webforms(req)
 
     def apply_response_edits(self, flow) -> None:
-        """Apply user edits from the Raw tab back to the flow's response."""
+        """Apply user edits from Hex and Raw tabs back to the flow's response."""
+        if self._hex_view is not None and self._hex_view.is_modified():
+            # Same precedence as the request side: the Hex buffer wins over
+            # a Raw editor that has not been regenerated since the edit.
+            self.apply_hex_edits(flow)
+            return
         raw_text = self._text_widgets.get("Raw")
         if not raw_text or self._raw_guard_active:
             # Nothing was displayed (big-body notice), so there is nothing to apply.
@@ -2782,7 +3751,8 @@ class InspectorPanel(QWidget):
             if self._json_tree:
                 self._json_tree.show_message("(waiting for response...)")
             self.set_content("XML", "")
-            self.set_content("Hex", "")
+            if self._hex_view:
+                self._hex_view.clear("(waiting for response...)")
             if self._image_widget:
                 self._image_widget._label.setText("")
             if self._web_view:
@@ -5942,6 +6912,17 @@ class MitmGuiMainWindow(QMainWindow):
         self._session_table.viewport().setFont(font)
         self._session_table.horizontalHeader().setFont(font)
         self._session_table.verticalHeader().setFont(font)
+        # The theme stylesheets set a global "* { font-size: 13px; }" rule
+        # which wins over setFont() whenever the style is (re)polished - so
+        # the session list ignored this setting in every styled theme and
+        # snapped to the theme's size after a theme switch.  A widget-level
+        # rule has priority over the application stylesheet and survives
+        # theme changes, making the size chosen in Settings authoritative.
+        # Scoped to the view/headers so popups parented to the table (its
+        # context menu) keep the theme's font.
+        self._session_table.setStyleSheet(
+            f"QTableView, QHeaderView {{ font-size: {int(size)}pt; }}"
+        )
         # Keep row height and header height in sync with the font, so the
         # list stays readable when the font is scaled very large or small.
         metrics = QFontMetrics(font)
@@ -6071,10 +7052,10 @@ class MitmGuiMainWindow(QMainWindow):
         super().showEvent(event)
         # The theme stylesheet sets a global font-size that Qt applies when the
         # window is first polished — i.e. after the font was set during
-        # construction — and a stylesheet font beats setFont(). Re-assert the
-        # Session List Font Size here so the list follows Settings from the
-        # start instead of showing the theme's size until something else
-        # re-applies it (which is why visiting Options used to change it).
+        # construction. Re-apply the Session List Font Size here (its
+        # widget-level rule overrides the theme's size) so the list follows
+        # Settings from the start instead of showing the theme's size until
+        # something else re-applies it.
         self._apply_session_list_font_size()
         overlay = getattr(self, "_frame_overlay", None)
         if overlay is not None:
@@ -6139,8 +7120,12 @@ class MitmGuiMainWindow(QMainWindow):
         # QScintilla editors draw their own colours, so refresh them too.
         for w in self.findChildren(_ScintillaTextEdit):
             w.apply_theme(theme_id)
-        # The themed QSS sets a global font size which wins over the widget
-        # font, so re-assert the Session List Font Size after applying it.
+        # The Hex view paints itself as well.
+        for w in self.findChildren(_HexViewWidget):
+            w.apply_theme(theme_id)
+        # The themed QSS again applies its global font size on top of the
+        # widget fonts; re-apply the Session List Font Size so the list keeps
+        # the size chosen in Settings.
         self._apply_session_list_font_size()
         self._config.theme = theme_id
         self._config.save()

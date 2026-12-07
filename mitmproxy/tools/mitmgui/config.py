@@ -44,6 +44,7 @@ class AppConfig:
             "window_maximized": False,
             "raw_encoding": "utf-8",
             "raw_font_zoom": -2,  # QScintilla zoom level for Raw / New Session
+            "hex_font_size": 10,  # point size of the virtualized Hex view
             "raw_word_wrap": True,  # Word Wrap for Raw editors (on by default)
             "session_list_font_size": 15,
             "mcp_enabled": False,  # MCP server listening on 127.0.0.1:7290
@@ -224,6 +225,15 @@ class AppConfig:
     @raw_word_wrap.setter
     def raw_word_wrap(self, val: bool) -> None:
         self._data["settings"]["raw_word_wrap"] = bool(val)
+
+    @property
+    def hex_font_size(self) -> int:
+        """Point size of the virtualized Hex view."""
+        return int(self._data["settings"].get("hex_font_size", 10))
+
+    @hex_font_size.setter
+    def hex_font_size(self, val: int) -> None:
+        self._data["settings"]["hex_font_size"] = int(val)
 
     @property
     def session_list_font_size(self) -> int:
