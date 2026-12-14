@@ -6,10 +6,13 @@ parsed as HTTP/HTTPS.  The layout mirrors the WebSocket viewer: a chat-style
 session list and a per-session message log with manual send boxes.
 """
 
+import time
+
 from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -83,6 +86,27 @@ def _session_last_time(flow) -> str:
     if flow.client_conn.timestamp_start:
         return _fmt_time(flow.client_conn.timestamp_start)
     return ""
+
+
+def _fmt_datetime(timestamp: float | None) -> str:
+    """Format a connection timestamp in local time with milliseconds."""
+    if not timestamp:
+        return "—"
+    millis = int((timestamp % 1) * 1000)
+    return (
+        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
+        + f".{millis:03d}"
+    )
+
+
+def _source_parts(flow) -> tuple[str, str]:
+    """Return the client's (IP, port) pair."""
+    peer = flow.client_conn.peername
+    if not peer:
+        return "?", "?"
+    host = str(peer[0]) if len(peer) > 0 else "?"
+    port = str(peer[1]) if len(peer) > 1 else "?"
+    return host, port
 
 
 def _avatar_text(flow) -> str:
@@ -281,6 +305,10 @@ class SocketWindow(QDialog):
         menu = QMenu(self)
         view_action = menu.addAction("View")
         view_action.triggered.connect(lambda _=False, f=flow: self._open_view(f))
+        properties_action = menu.addAction("属性")
+        properties_action.triggered.connect(
+            lambda _=False, f=flow: self._open_properties(f)
+        )
         menu.addSeparator()
         disconnect_action = menu.addAction("Disconnect")
         disconnect_action.setEnabled(bool(flow.live))
@@ -296,6 +324,18 @@ class SocketWindow(QDialog):
     def _open_view(self, flow) -> None:
         """Chat-style message log with the manual send boxes."""
         dialog = _SocketViewDialog(self._master, flow, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._views.append(dialog)
+        dialog.destroyed.connect(
+            lambda _=None, d=dialog: d in self._views and self._views.remove(d)
+        )
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _open_properties(self, flow) -> None:
+        """Read-only properties: time, source IP/port and destination."""
+        dialog = _SocketPropertiesDialog(flow, self)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._views.append(dialog)
         dialog.destroyed.connect(
@@ -322,6 +362,55 @@ class SocketWindow(QDialog):
         self._removed.add(fid)
         self._remove_row(fid)
         self._status.setText("Session removed from this list.")
+
+
+class _SocketPropertiesDialog(QDialog):
+    """Read-only properties of one raw TCP session."""
+
+    def __init__(self, flow, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"属性 - {_session_title(flow, max_chars=80)}")
+        self.setWindowIcon(_socket_icon())
+        self.setMinimumWidth(360)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        peer_host, peer_port = _source_parts(flow)
+        start = flow.client_conn.timestamp_start or getattr(
+            flow, "timestamp_created", None
+        )
+        end = flow.client_conn.timestamp_end
+        protocol = _protocol(flow) or "—"
+        state = "连接中" if flow.live else "已关闭"
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        for label, value in (
+            ("连接时间", _fmt_datetime(start)),
+            ("结束时间", _fmt_datetime(end) if end else "—"),
+            ("来源 IP", peer_host),
+            ("来源端口", peer_port),
+            ("目标地址", _target(flow)),
+            ("协议", protocol),
+            ("状态", state),
+        ):
+            value_label = QLabel(value)
+            value_label.setTextFormat(Qt.TextFormat.PlainText)
+            value_label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+                | Qt.TextInteractionFlag.TextSelectableByKeyboard
+            )
+            form.addRow(f"{label}:", value_label)
+        layout.addLayout(form)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.close)
+        close_row.addWidget(close_btn)
+        layout.addLayout(close_row)
 
 
 class _SocketViewDialog(QDialog):
