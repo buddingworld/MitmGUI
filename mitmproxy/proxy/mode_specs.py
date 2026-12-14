@@ -26,6 +26,7 @@ import dataclasses
 import platform
 import re
 import sys
+import uuid
 from urllib.parse import unquote
 from urllib.parse import urlsplit
 from abc import ABCMeta
@@ -275,6 +276,71 @@ class Socks5Mode(ProxyMode):
 
     def __post_init__(self) -> None:
         _check_empty(self.data)
+
+
+class _SecretModeMixin:
+    """Shared behaviour for modes whose data is a percent-encoded secret.
+
+    The secret (UUID or password) is carried in the mode data, which means it
+    is percent-encoded because the mode grammar reserves ``@`` for the listen
+    address.
+    """
+
+    transport_protocol = TCP
+    secret: str = ""
+
+    @property
+    def display_spec(self) -> str:
+        """The mode specification with the secret removed, for the UI."""
+        host = self.custom_listen_host or ""
+        port = self.custom_listen_port
+        if port is None:
+            return self.type_name
+        return f"{self.type_name}@{host}:{port}" if host else f"{self.type_name}@{port}"
+
+    def _decode_secret(self) -> str:
+        return unquote(self.data)
+
+
+class VlessMode(_SecretModeMixin, ProxyMode):
+    """A VLESS proxy (plain TCP transport, no TLS)."""
+
+    description = "VLESS proxy"
+    default_port = 1080
+    secret: str = ""
+
+    def __post_init__(self) -> None:
+        try:
+            self.secret = str(uuid.UUID(self._decode_secret()))
+        except ValueError:
+            raise ValueError("invalid UUID")
+
+
+class VmessMode(_SecretModeMixin, ProxyMode):
+    """A VMess proxy (plain TCP transport, no TLS)."""
+
+    description = "VMess proxy"
+    default_port = 1080
+    secret: str = ""
+
+    def __post_init__(self) -> None:
+        try:
+            self.secret = str(uuid.UUID(self._decode_secret()))
+        except ValueError:
+            raise ValueError("invalid UUID")
+
+
+class TrojanMode(_SecretModeMixin, ProxyMode):
+    """A Trojan proxy (plain TCP transport, no TLS)."""
+
+    description = "Trojan proxy"
+    default_port = 443
+    secret: str = ""
+
+    def __post_init__(self) -> None:
+        self.secret = self._decode_secret()
+        if not self.secret:
+            raise ValueError("password must not be empty")
 
 
 class DnsMode(ProxyMode):

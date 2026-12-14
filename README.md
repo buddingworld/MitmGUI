@@ -41,6 +41,8 @@ MitmGUI 是基于 mitmproxy 内核构建的桌面抓包、调试和流量改写�
 - Ctrl+F 查找会话：`确认搜索` 两侧的 `←` / `→` 在匹配结果之间跳转（循环），搜索窗口不再自动关闭；在 `确认搜索` 上右键选择 `搜索并选中` 可一次性选中所有匹配会话。
 - URL Replace 只改写连接目标（mitmproxy 按 `request.host` / `request.port` 选择上游服务器），**不改动 `Host` 头**；需要连 `Host` 一起改时，再加一条针对 `Request.Headers` 的规则即可（如 `Host: a.com` → `Host: b.com`）。
 - Config - Connections 里有 `Lazy connections` 开关（默认开启）：上游连接推迟到规则跑完之后才建立，因此连接目标由规则决定，不受原目标是否可达/能否解析影响。关掉则恢复 mitmproxy 的 eager 策略（会精确镜像服务端 ALPN，但规则只能重定向可达的目标）。
+- Config - Connections 中 `Listen IP` 与端口在同一行显示，`Http Versions` 的三个选项也在同一行显示。
+- Config - Connections 新增 `Other Protocol Listener`：可单独启用一个 SOCKS5 / VLESS / VMess / Trojan 监听地址（独立的 IP、端口，以及 VLESS/VMess 的 UUID 或 Trojan 密码；SOCKS5/VLESS/VMess/Trojan 均为明文 TCP 传输，不在此处终止 TLS/WebSocket 包装）。下方会按当前协议和地址生成可复制的分享链接（VLESS 为 `vless://...?security=none&type=tcp`），Listen IP 为 `0.0.0.0` 时链接自动使用本机局域网 IP。监听器收到的 HTTP/HTTPS 流量会像普通代理连接一样被 mitmproxy 解析、解密并出现在会话列表中；无法解析的原始 TCP 流量则显示在 Tools - Socket 中。
 - Hosts Remapping 支持连接目标重映射，并可保留原始 Host 头。它是在建连时改写地址（`server_connect` 钩子），所以 **eager / lazy 两种策略下都生效**，与上面的 `Lazy connections` 开关无关。
 
 ```text
@@ -67,12 +69,14 @@ Tools 窗口提供常用调试工具：
 - URL：支持普通编码、完整字节编码、逐行处理，解码时兼容 `+` 转空格。
 - 窗口右上角有 `Always on Top` 勾选框（默认关闭），可让 Tools 窗口始终置顶。
 - WebSocket 会话窗口：消息按聊天气泡展示，气泡宽度上限 936px（比原来宽 80%），窗口默认 1100px 宽；超长内容折叠为 3 行并可展开；无法在词边界换行的长串（紧凑 JSON、base64、token）也会自动换行完整显示，单行消息不会再被截断。
+- Socket 会话窗口（Tools - Socket）：按与 WebSocket 窗口相同的聊天形式展示原始 TCP 会话，支持双击查看消息、向两个方向注入数据、断开连接和从列表移除。
 
 ### 配置与运行体验
 
 - Config 窗口集中管理 HTTPS、连接、系统代理、SendTo 和通用设置。
 - 会话列表字号只由 Config 中的 `Session List Font Size` 决定，不再受主题样式表字号影响（此前打开再关闭 Config 会让字号跳变）。
 - 支持系统代理一键切换，默认监听 `127.0.0.1:8080`。
+- 锁屏（`Win+L`）后通过 Windows 远程桌面解锁时，会重新应用无边框 DWM 阴影并强制重绘窗口，避免窗口内容变成透明、按钮仍可点击的状态。
 - Logs 窗口按 Plugin、Info、Error、Debug 分类展示运行日志。
 - `rules.py` 自定义脚本可热加载，适合实现一次性或高度定制的流量处理逻辑。
 - 配置文件损坏或缺失时自动回退默认值，避免 GUI 无法启动。

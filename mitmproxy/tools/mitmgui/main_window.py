@@ -80,6 +80,7 @@ from mitmproxy.tools.mitmgui.config import AppConfig
 from mitmproxy.tools.mitmgui.master import _AutoRulesAddon, MitmGuiMaster, match_filter_rule
 from mitmproxy.tools.mitmgui.mcp_server import MCP_URL, McpServer
 from mitmproxy.tools.mitmgui.session_list import SessionTableModel
+from mitmproxy.tools.mitmgui.socket_window import SocketWindow
 from mitmproxy.tools.mitmgui import text_convert
 from mitmproxy.tools.mitmgui.websocket_window import WebSocketWindow
 
@@ -347,6 +348,12 @@ def _make_icon(icon_type: str, bg_color: str, size: int = 64) -> QIcon:
         p.drawRoundedRect(40, 18, 16, 28, 4, 4)
         p.drawLine(24, 26, 40, 26)
         p.drawLine(24, 38, 40, 38)
+
+    elif icon_type == "socket":
+        # Two brackets facing each other, connected by a single channel
+        p.drawRoundedRect(8, 18, 14, 28, 4, 4)
+        p.drawRoundedRect(42, 18, 14, 28, 4, 4)
+        p.drawLine(22, 32, 42, 32)
 
     elif icon_type == "help":
         # Question mark
@@ -628,6 +635,24 @@ if sys.platform == "win32":
     _SWP_NOSIZE = 0x0001
     _SWP_NOZORDER = 0x0004
     _SWP_FRAMECHANGED = 0x0020
+    _RDW_INVALIDATE = 0x0001
+    _RDW_ALLCHILDREN = 0x0080
+    _RDW_UPDATENOW = 0x0100
+
+    # Session / display / composition notifications.  A lock screen + RDP
+    # desktop switch can invalidate the DWM frame applied by _enable_dwm_shadow;
+    # these messages are the hooks to re-apply it.
+    _WM_DWMCOMPOSITIONCHANGED = 0x031E
+    _WM_DISPLAYCHANGE = 0x007E
+    _WM_DPICHANGED = 0x02E0
+    _WM_POWERBROADCAST = 0x0218
+    _WM_WTSSESSION_CHANGE = 0x02B1
+    _PBT_APMRESUMESUSPEND = 0x0007
+    _PBT_APMRESUMEAUTOMATIC = 0x0012
+    _WTS_CONSOLE_CONNECT = 0x1
+    _WTS_REMOTE_CONNECT = 0x3
+    _WTS_SESSION_UNLOCK = 0x8
+    _NOTIFY_FOR_THIS_SESSION = 0
 
 _EDGE_CURSORS = {
     "n": Qt.CursorShape.SizeVerCursor,
@@ -6760,6 +6785,7 @@ class MitmGuiMainWindow(QMainWindow):
         self._plugins_dialog: "PluginsDialog | None" = None  # single instance
         self._tools_dialog: "ToolsDialog | None" = None  # single instance
         self._websocket_window: "WebSocketWindow | None" = None  # single instance
+        self._socket_window: "SocketWindow | None" = None  # single instance
 
         # Plugins run on the proxy thread; bridge their Logs/New Session calls
         # back to the GUI thread.
@@ -6781,6 +6807,17 @@ class MitmGuiMainWindow(QMainWindow):
         self._normal_geo: QRect | None = None            # geometry to restore to after maximize
         self._mouse_grabbed = False                      # system-menu Move/Size loop
         self._dwm_shadow_enabled = False                 # DWM shadow applied once on first show
+        self._wts_registered = False                     # lock/unlock + RDP notifications
+        self._wts_hwnd: int | None = None                # window handle registered with WTS
+        self._native_recovery_pending = False            # repair again when restored
+        # Coalesce bursts of session/display messages into two recovery passes:
+        # DWM and the display driver finish a desktop switch asynchronously.
+        self._native_recovery_timer = QTimer(self)
+        self._native_recovery_timer.setSingleShot(True)
+        self._native_recovery_timer.timeout.connect(self._recover_native_window)
+        self._native_recovery_retry = QTimer(self)
+        self._native_recovery_retry.setSingleShot(True)
+        self._native_recovery_retry.timeout.connect(self._recover_native_window)
         self.setMouseTracking(True)  # hover feedback for edge resizing
         QApplication.instance().installEventFilter(self)  # keep edge cursor in sync over child widgets
 
@@ -6988,6 +7025,9 @@ class MitmGuiMainWindow(QMainWindow):
         websocket_action = QAction("&WebSocket", self)
         websocket_action.triggered.connect(self._open_websocket_window)
         tools_menu.addAction(websocket_action)
+        socket_action = QAction("&Socket", self)
+        socket_action.triggered.connect(self._open_socket_window)
+        tools_menu.addAction(socket_action)
         tools_menu.addSeparator()
         self._options_action = QAction("&Options...", self)
         self._options_action.triggered.connect(self._open_options)
@@ -7063,6 +7103,12 @@ class MitmGuiMainWindow(QMainWindow):
         if not self._dwm_shadow_enabled:
             self._dwm_shadow_enabled = True
             self._enable_dwm_shadow()
+        if sys.platform == "win32":
+            self._register_session_notifications()
+            if self._native_recovery_pending:
+                # The window was hidden/minimized during a session switch;
+                # repair the surface now that it is shown again.
+                self._schedule_native_recovery()
         if self._start_maximized:
             self._start_maximized = False
             self.showMaximized()
@@ -7099,6 +7145,123 @@ class MitmGuiMainWindow(QMainWindow):
         except Exception:
             # Never let a WinAPI error escape: PyQt crashes the process if an
             # exception crosses a native boundary.
+            pass
+
+    def _register_session_notifications(self) -> None:
+        """Ask Windows to notify us about lock/unlock and RDP session switches."""
+        if sys.platform != "win32":
+            return
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            return
+        if self._wts_registered and self._wts_hwnd == hwnd:
+            return
+        if self._wts_registered:
+            # The native window handle was recreated; move the registration.
+            self._unregister_session_notifications()
+        try:
+            wtsapi32 = ctypes.windll.wtsapi32
+            wtsapi32.WTSRegisterSessionNotification.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+            ]
+            wtsapi32.WTSRegisterSessionNotification.restype = wintypes.BOOL
+            if wtsapi32.WTSRegisterSessionNotification(
+                wintypes.HWND(hwnd), _NOTIFY_FOR_THIS_SESSION
+            ):
+                self._wts_registered = True
+                self._wts_hwnd = hwnd
+        except Exception:
+            # Session notifications are an optional recovery hook.
+            pass
+
+    def _unregister_session_notifications(self) -> None:
+        if sys.platform != "win32" or not self._wts_registered:
+            return
+        hwnd = self._wts_hwnd
+        if hwnd is None:
+            try:
+                hwnd = int(self.winId())
+            except Exception:
+                hwnd = None
+        if hwnd is not None:
+            try:
+                ctypes.windll.wtsapi32.WTSUnRegisterSessionNotification(
+                    wintypes.HWND(hwnd)
+                )
+            except Exception:
+                pass
+        self._wts_registered = False
+        self._wts_hwnd = None
+
+    def _schedule_native_recovery(self) -> None:
+        """Re-apply the frameless DWM frame after a session/display change.
+
+        Locking the screen and unlocking it through RDP switches desktops and
+        the display composition; the DWM frame applied by
+        :meth:`_enable_dwm_shadow` can be invalidated, leaving the client area
+        transparent while the native window keeps receiving input.  A short
+        delay lets DWM settle, and a second pass catches drivers that take
+        longer to finish the mode switch.
+        """
+        if sys.platform != "win32":
+            return
+        self._native_recovery_pending = True
+        self._native_recovery_timer.start(300)
+        self._native_recovery_retry.start(1800)
+
+    def _recover_native_window(self) -> None:
+        """Re-apply the DWM frame and repaint without touching window state.
+
+        Only the native frame attributes and the client-area painting are
+        refreshed: flags, geometry, visibility, focus and the theme stay
+        exactly as they are, so the window looks and behaves unchanged once
+        the desktop transition is over.
+        """
+        if sys.platform != "win32":
+            return
+        try:
+            self._dwm_shadow_enabled = False
+            self._enable_dwm_shadow()
+            self._dwm_shadow_enabled = True
+            try:
+                ctypes.windll.dwmapi.DwmFlush()
+            except Exception:
+                pass
+            try:
+                # Force the native window (and its child widgets) through a
+                # paint cycle even if Qt still considers the window exposed.
+                redraw = ctypes.windll.user32.RedrawWindow
+                redraw.argtypes = [
+                    wintypes.HWND,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    wintypes.UINT,
+                ]
+                redraw.restype = wintypes.BOOL
+                redraw(
+                    wintypes.HWND(int(self.winId())),
+                    None,
+                    None,
+                    _RDW_INVALIDATE | _RDW_ALLCHILDREN | _RDW_UPDATENOW,
+                )
+            except Exception:
+                pass
+            overlay = getattr(self, "_frame_overlay", None)
+            if overlay is not None:
+                overlay.setGeometry(self.rect())
+                overlay.raise_()
+                overlay.update()
+            central = self.centralWidget()
+            if central is not None:
+                central.update()
+            self.update()
+            self.repaint()
+            if not self.isMinimized() and self.isVisible():
+                self._native_recovery_pending = False
+        except Exception:
+            # Recovery must never take the window down.
             pass
 
     def _show_about(self) -> None:
@@ -7429,7 +7592,9 @@ class MitmGuiMainWindow(QMainWindow):
                 f" Proxy ERROR: {self._master.startup_errors[0]}"
             )
         else:
-            specs = [s.mode.full_spec for s in servers]
+            specs = [
+                getattr(s.mode, "display_spec", s.mode.full_spec) for s in servers
+            ]
             self._status_label.setText(
                 f" Proxy: {', '.join(specs)} | Sessions: {len(self._session_model._flows)}"
             )
@@ -9812,6 +9977,18 @@ class MitmGuiMainWindow(QMainWindow):
         self._websocket_window.raise_()
         self._websocket_window.activateWindow()
 
+    def _open_socket_window(self) -> None:
+        """Open the (single instance) Socket session list window."""
+        if self._socket_window is None:
+            self._socket_window = SocketWindow(self._master, self)
+            self._socket_window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._socket_window.destroyed.connect(
+                lambda: setattr(self, "_socket_window", None)
+            )
+        self._socket_window.show()
+        self._socket_window.raise_()
+        self._socket_window.activateWindow()
+
     # ── Frameless window management ──
 
     def _apply_title_bar_theme(self, theme_id: str) -> None:
@@ -9990,6 +10167,10 @@ class MitmGuiMainWindow(QMainWindow):
             self._drag_offset = None
             self._update_edge_cursor(self.mapFromGlobal(QCursor.pos()))
             self._update_window_buttons()
+            # Repairing a session-switched surface while minimized is deferred:
+            # do it again once the window is restored and actually painted.
+            if not self.isMinimized() and self._native_recovery_pending:
+                self._schedule_native_recovery()
 
     def _begin_edge_resize(self, local_pos: QPoint, global_pos: QPoint) -> bool:
         """Start a Qt-level edge resize when ``local_pos`` (in window
@@ -10176,6 +10357,31 @@ class MitmGuiMainWindow(QMainWindow):
                     return True, 0
                 if msg.message == _WM_NCHITTEST:
                     return True, _HTCLIENT
+                if msg.message == _WM_WTSSESSION_CHANGE:
+                    # Lock/unlock and console<->RDP switches invalidate the
+                    # DWM frame on some drivers; re-apply it once the desktop
+                    # is back (not while the secure lock screen is active).
+                    if msg.wParam in (
+                        _WTS_SESSION_UNLOCK,
+                        _WTS_REMOTE_CONNECT,
+                        _WTS_CONSOLE_CONNECT,
+                    ):
+                        self._schedule_native_recovery()
+                    return False, 0
+                if msg.message in (
+                    _WM_DWMCOMPOSITIONCHANGED,
+                    _WM_DISPLAYCHANGE,
+                    _WM_DPICHANGED,
+                ):
+                    self._schedule_native_recovery()
+                    return False, 0
+                if msg.message == _WM_POWERBROADCAST:
+                    if msg.wParam in (
+                        _PBT_APMRESUMEAUTOMATIC,
+                        _PBT_APMRESUMESUSPEND,
+                    ):
+                        self._schedule_native_recovery()
+                    return False, 0
             except Exception:
                 # Never let a Python error escape nativeEvent: PyQt crashes the
                 # process (0xC0000409) when an exception crosses the C++ boundary.
@@ -10201,6 +10407,7 @@ class MitmGuiMainWindow(QMainWindow):
         return True, 0
 
     def closeEvent(self, event) -> None:
+        self._unregister_session_notifications()
         # Persist window state so the next launch opens where it left off
         if self.isMaximized():
             geo = self._normal_geo if self._normal_geo is not None else self.normalGeometry()

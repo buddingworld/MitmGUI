@@ -6,6 +6,8 @@ Reads/writes Config.json in the current working directory.
 import json
 import os
 import sys
+import uuid
+from urllib.parse import quote
 
 
 class AppConfig:
@@ -31,6 +33,14 @@ class AppConfig:
             # an Auto Rule that rewrites the URL decides where it goes. Off =
             # mitmproxy's "eager": connect as soon as the CONNECT arrives.
             "lazy_connections": True,
+            # Optional second listener speaking another proxy protocol on its
+            # own address. The secret is the VLESS/VMess UUID or Trojan
+            # password (unused for SOCKS5).
+            "alt_protocol_enabled": False,
+            "alt_protocol": "socks5",  # "socks5", "vless", "vmess", "trojan"
+            "alt_protocol_host": "127.0.0.1",
+            "alt_protocol_port": 1080,
+            "alt_protocol_secret": "",
         },
         "gateway": {
             "mode": "no_proxy",  # "system", "manual", "no_proxy"
@@ -135,6 +145,89 @@ class AppConfig:
     @lazy_connections.setter
     def lazy_connections(self, val: bool) -> None:
         self._data["connections"]["lazy_connections"] = bool(val)
+
+    @property
+    def alt_protocol_enabled(self) -> bool:
+        return bool(self._data["connections"].get("alt_protocol_enabled", False))
+
+    @alt_protocol_enabled.setter
+    def alt_protocol_enabled(self, val: bool) -> None:
+        self._data["connections"]["alt_protocol_enabled"] = bool(val)
+
+    @property
+    def alt_protocol(self) -> str:
+        value = self._data["connections"].get("alt_protocol", "socks5")
+        return value if value in ("socks5", "vless", "vmess", "trojan") else "socks5"
+
+    @alt_protocol.setter
+    def alt_protocol(self, val: str) -> None:
+        self._data["connections"]["alt_protocol"] = val
+
+    @property
+    def alt_protocol_host(self) -> str:
+        return self._data["connections"].get("alt_protocol_host", "127.0.0.1")
+
+    @alt_protocol_host.setter
+    def alt_protocol_host(self, val: str) -> None:
+        self._data["connections"]["alt_protocol_host"] = val
+
+    @property
+    def alt_protocol_port(self) -> int:
+        return int(self._data["connections"].get("alt_protocol_port", 1080))
+
+    @alt_protocol_port.setter
+    def alt_protocol_port(self, val: int) -> None:
+        self._data["connections"]["alt_protocol_port"] = int(val)
+
+    @property
+    def alt_protocol_secret(self) -> str:
+        return self._data["connections"].get("alt_protocol_secret", "")
+
+    @alt_protocol_secret.setter
+    def alt_protocol_secret(self, val: str) -> None:
+        self._data["connections"]["alt_protocol_secret"] = val
+
+    @property
+    def alt_protocol_mode(self) -> str | None:
+        """The mitmproxy mode spec for the optional second listener.
+
+        Returns None when the listener is disabled or its configuration is
+        incomplete, so a hand-edited Config.json cannot crash startup.
+        """
+        if not self.alt_protocol_enabled:
+            return None
+        protocol = self.alt_protocol
+        host = self.alt_protocol_host or "127.0.0.1"
+        port = self.alt_protocol_port
+        if not (1 <= port <= 65535):
+            return None
+        if self.alt_protocol_overlaps_main():
+            return None
+        if protocol == "socks5":
+            return f"socks5@{host}:{port}"
+        secret = self.alt_protocol_secret.strip()
+        if not secret:
+            return None
+        if protocol in ("vless", "vmess"):
+            try:
+                uuid.UUID(secret)
+            except ValueError:
+                return None
+        return f"{protocol}:{quote(secret, safe='')}@{host}:{port}"
+
+    def alt_protocol_overlaps_main(self) -> bool:
+        """True if the second listener would bind the main listener's address."""
+        wildcards = {"", "0.0.0.0", "::", "[::]"}
+        main_host = self.listen_host.strip()
+        alt_host = self.alt_protocol_host.strip()
+        return (
+            self.alt_protocol_port == self.listen_port
+            and (
+                main_host == alt_host
+                or main_host in wildcards
+                or alt_host in wildcards
+            )
+        )
 
     # ── Gateway ──
 
@@ -303,6 +396,12 @@ class AppConfig:
             new_mode = ["regular"]
         else:
             new_mode = list(opts.mode)
+
+        # Optional second listener (SOCKS5 / VLESS / VMess / Trojan).
+        alt_mode = self.alt_protocol_mode
+        if alt_mode and alt_mode not in new_mode:
+            new_mode.append(alt_mode)
+
         if new_mode != list(opts.mode):
             updates["mode"] = new_mode
 

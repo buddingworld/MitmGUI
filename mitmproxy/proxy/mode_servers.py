@@ -495,6 +495,21 @@ class Socks5Instance(AsyncioServerInstance[mode_specs.Socks5Mode]):
         return layers.modes.Socks5Proxy(context)
 
 
+class VlessInstance(AsyncioServerInstance[mode_specs.VlessMode]):
+    def make_top_layer(self, context: Context) -> Layer:
+        return layers.alt_proxies.VlessProxy(context)
+
+
+class VmessInstance(AsyncioServerInstance[mode_specs.VmessMode]):
+    def make_top_layer(self, context: Context) -> Layer:
+        return layers.alt_proxies.VmessProxy(context)
+
+
+class TrojanInstance(AsyncioServerInstance[mode_specs.TrojanMode]):
+    def make_top_layer(self, context: Context) -> Layer:
+        return layers.alt_proxies.TrojanProxy(context)
+
+
 class DnsInstance(AsyncioServerInstance[mode_specs.DnsMode]):
     def make_top_layer(self, context: Context) -> Layer:
         return layers.DNSLayer(context)

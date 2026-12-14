@@ -1,15 +1,22 @@
 """Options dialog for mitmgui with Https / Connections / Gateway tabs."""
 
+import base64
+import json
 import math
 import os
 import random
+import secrets
 import string
 import datetime
+import uuid
+from urllib.parse import quote
 
-from PyQt6.QtCore import Qt, QPointF, pyqtSignal
+from PyQt6.QtCore import Qt, QPointF, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap, QFont, QPen
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -28,6 +35,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from mitmproxy.net import local_ip
 from mitmproxy.tools.mitmgui import themes
 from mitmproxy.tools.mitmgui.config import AppConfig
 from mitmproxy.tools.mitmgui.mcp_server import MCP_URL
@@ -45,6 +53,7 @@ class OptionsDialog(QDialog):
         self._config = config
         self._original_data = self._snapshot()
         self._modified = False
+        self._lan_ip: str | None = None
 
         self.setWindowTitle("Options")
         self.setMinimumSize(500, 400)
@@ -477,19 +486,25 @@ class OptionsDialog(QDialog):
         w = QWidget()
         layout = QFormLayout(w)
 
+        # Listen IP and port share one row.
+        listen_row = QHBoxLayout()
+        listen_row.setContentsMargins(0, 0, 0, 0)
         self._listen_host_edit = QLineEdit(self._config.listen_host)
         self._listen_host_edit.setPlaceholderText("127.0.0.1")
-        self._listen_host_edit.textChanged.connect(lambda: setattr(self, "_modified", True))
-        layout.addRow("Listen IP:", self._listen_host_edit)
-
+        self._listen_host_edit.textChanged.connect(self._mark_modified)
+        listen_row.addWidget(self._listen_host_edit, 1)
+        listen_row.addWidget(QLabel("Port:"))
         self._listen_port_edit = QLineEdit(str(self._config.listen_port))
         self._listen_port_edit.setPlaceholderText("8080")
-        self._listen_port_edit.textChanged.connect(lambda: setattr(self, "_modified", True))
-        layout.addRow("Listen Port:", self._listen_port_edit)
+        self._listen_port_edit.setFixedWidth(90)
+        self._listen_port_edit.textChanged.connect(self._mark_modified)
+        listen_row.addWidget(self._listen_port_edit)
+        layout.addRow("Listen IP:", listen_row)
 
+        # All HTTP versions share one row.
         http_versions = QGroupBox("Http Versions")
-        hv_layout = QVBoxLayout(http_versions)
-        hv_layout.setSpacing(4)
+        hv_layout = QHBoxLayout(http_versions)
+        hv_layout.setSpacing(16)
 
         self._http11_cb = QCheckBox("HTTP/1.1")
         self._http11_cb.setChecked(True)
@@ -511,8 +526,12 @@ class OptionsDialog(QDialog):
         )
         self._http3_cb.setChecked(self._config.http3_enabled)
         hv_layout.addWidget(self._http3_cb)
+        hv_layout.addStretch(1)
 
         layout.addRow(http_versions)
+
+        alt_group = self._create_alt_protocol_group()
+        layout.addRow(alt_group)
 
         conn_strategy = QGroupBox("Connection Strategy")
         cs_layout = QVBoxLayout(conn_strategy)
@@ -534,6 +553,247 @@ class OptionsDialog(QDialog):
 
         layout.addItem(None)
         return w
+
+    def _create_alt_protocol_group(self) -> QGroupBox:
+        """Optional second listener speaking SOCKS5/VLESS/VMess/Trojan."""
+        group = QGroupBox("Other Protocol Listener")
+        form = QFormLayout(group)
+        form.setSpacing(6)
+
+        self._alt_enable_cb = QCheckBox("Enable")
+        self._alt_enable_cb.setToolTip(
+            "Listen for SOCKS5, VLESS, VMess or Trojan on a second address.\n"
+            "HTTP/HTTPS is intercepted like any other proxy connection; traffic "
+            "that cannot be parsed is listed under Tools -> Socket."
+        )
+        self._alt_enable_cb.setChecked(self._config.alt_protocol_enabled)
+        self._alt_enable_cb.toggled.connect(self._on_alt_enabled_toggled)
+        form.addRow(self._alt_enable_cb)
+
+        self._alt_protocol_combo = QComboBox()
+        for label, value in (
+            ("SOCKS5", "socks5"),
+            ("VLESS", "vless"),
+            ("VMess", "vmess"),
+            ("Trojan", "trojan"),
+        ):
+            self._alt_protocol_combo.addItem(label, value)
+        index = self._alt_protocol_combo.findData(self._config.alt_protocol)
+        self._alt_protocol_combo.setCurrentIndex(max(0, index))
+        self._alt_protocol_combo.currentIndexChanged.connect(
+            self._on_alt_protocol_changed
+        )
+        form.addRow("Protocol:", self._alt_protocol_combo)
+
+        self._alt_secret_widget = QWidget()
+        secret_row = QHBoxLayout(self._alt_secret_widget)
+        secret_row.setContentsMargins(0, 0, 0, 0)
+        self._alt_secret_edit = QLineEdit(self._config.alt_protocol_secret)
+        self._alt_secret_edit.textChanged.connect(self._mark_modified)
+        self._alt_secret_gen_btn = QPushButton("Generate")
+        self._alt_secret_gen_btn.clicked.connect(self._generate_alt_secret)
+        secret_row.addWidget(self._alt_secret_edit, 1)
+        secret_row.addWidget(self._alt_secret_gen_btn)
+        self._alt_secret_label = QLabel("UUID:")
+        form.addRow(self._alt_secret_label, self._alt_secret_widget)
+
+        alt_address_row = QHBoxLayout()
+        alt_address_row.setContentsMargins(0, 0, 0, 0)
+        self._alt_host_edit = QLineEdit(self._config.alt_protocol_host)
+        self._alt_host_edit.setPlaceholderText("127.0.0.1")
+        self._alt_host_edit.textChanged.connect(self._mark_modified)
+        alt_address_row.addWidget(self._alt_host_edit, 1)
+        alt_address_row.addWidget(QLabel("Port:"))
+        self._alt_port_edit = QLineEdit(str(self._config.alt_protocol_port))
+        self._alt_port_edit.setPlaceholderText("1080")
+        self._alt_port_edit.setFixedWidth(90)
+        self._alt_port_edit.textChanged.connect(self._mark_modified)
+        alt_address_row.addWidget(self._alt_port_edit)
+        form.addRow("Listen IP:", alt_address_row)
+
+        link_row = QHBoxLayout()
+        link_row.setContentsMargins(0, 0, 0, 0)
+        self._alt_link_edit = QLineEdit()
+        self._alt_link_edit.setReadOnly(True)
+        self._alt_link_edit.setFont(QFont("Consolas", 9))
+        self._alt_link_edit.setPlaceholderText(
+            "Fill in the UUID/password and a valid port to generate the link"
+        )
+        self._alt_link_edit.setToolTip(
+            "Copy this link into the phone client. It uses a plain TCP "
+            "transport (security=none): MitmGUI does not terminate outer "
+            "TLS/WebSocket wrappers. When Listen IP is 0.0.0.0, the link "
+            "uses this machine's LAN IP."
+        )
+        self._alt_link_copy_btn = QPushButton("Copy")
+        self._alt_link_copy_btn.setToolTip("Copy the share link to the clipboard")
+        self._alt_link_copy_btn.clicked.connect(self._copy_alt_link)
+        link_row.addWidget(self._alt_link_edit, 1)
+        link_row.addWidget(self._alt_link_copy_btn)
+        form.addRow("Link:", link_row)
+
+        self._alt_protocol_combo.currentIndexChanged.connect(self._update_alt_link)
+        self._alt_host_edit.textChanged.connect(self._update_alt_link)
+        self._alt_port_edit.textChanged.connect(self._update_alt_link)
+        self._alt_secret_edit.textChanged.connect(self._update_alt_link)
+
+        self._update_alt_protocol_widgets()
+        self._update_alt_link()
+        return group
+
+    def _mark_modified(self) -> None:
+        self._modified = True
+
+    def _on_alt_enabled_toggled(self, checked: bool) -> None:
+        self._modified = True
+        self._update_alt_protocol_widgets()
+        if checked and self._alt_needs_secret() and not self._alt_secret_edit.text():
+            self._generate_alt_secret()
+
+    def _on_alt_protocol_changed(self) -> None:
+        self._modified = True
+        if (
+            self._alt_enable_cb.isChecked()
+            and self._alt_needs_secret()
+            and not self._alt_secret_edit.text()
+        ):
+            self._generate_alt_secret()
+        self._update_alt_protocol_widgets()
+
+    def _alt_needs_secret(self) -> bool:
+        return self._alt_protocol_combo.currentData() in ("vless", "vmess", "trojan")
+
+    def _update_alt_protocol_widgets(self) -> None:
+        enabled = self._alt_enable_cb.isChecked()
+        needs_secret = self._alt_needs_secret()
+        self._alt_protocol_combo.setEnabled(enabled)
+        self._alt_host_edit.setEnabled(enabled)
+        self._alt_port_edit.setEnabled(enabled)
+        self._alt_secret_label.setVisible(needs_secret)
+        self._alt_secret_widget.setVisible(needs_secret)
+        self._alt_secret_edit.setEnabled(enabled)
+        self._alt_secret_gen_btn.setEnabled(enabled)
+        if needs_secret:
+            self._alt_secret_label.setText(
+                "Password:" if self._alt_protocol_combo.currentData() == "trojan"
+                else "UUID:"
+            )
+            self._alt_secret_edit.setPlaceholderText(
+                "password"
+                if self._alt_protocol_combo.currentData() == "trojan"
+                else "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            )
+
+    def _update_alt_link(self) -> None:
+        """Refresh the share link shown below the listener settings."""
+        link = self._build_alt_link()
+        self._alt_link_edit.setText(link)
+        self._alt_link_copy_btn.setEnabled(bool(link))
+
+    def _build_alt_link(self) -> str:
+        """Build a client share link for the currently selected protocol."""
+        protocol = self._alt_protocol_combo.currentData()
+        host = self._alt_host_edit.text().strip()
+        try:
+            port = int(self._alt_port_edit.text())
+        except ValueError:
+            return ""
+        if not host or not (1 <= port <= 65535):
+            return ""
+
+        link_host = self._resolve_link_host(host)
+        secret = self._alt_secret_edit.text().strip()
+
+        if protocol == "socks5":
+            return f"socks5://{link_host}:{port}#MitmGUI"
+
+        if protocol in ("vless", "vmess"):
+            try:
+                identifier = str(uuid.UUID(secret))
+            except ValueError:
+                return ""
+            if protocol == "vless":
+                return (
+                    f"vless://{identifier}@{link_host}:{port}"
+                    "?encryption=none&security=none&type=tcp#MitmGUI"
+                )
+            payload = {
+                "v": "2",
+                "ps": "MitmGUI",
+                "add": link_host.strip("[]"),
+                "port": str(port),
+                "id": identifier,
+                "aid": "0",
+                "scy": "auto",
+                "net": "tcp",
+                "type": "none",
+                "host": "",
+                "path": "",
+                "tls": "",
+                "sni": "",
+            }
+            encoded = base64.b64encode(
+                json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            ).decode("ascii")
+            return f"vmess://{encoded}"
+
+        if protocol == "trojan":
+            if not secret:
+                return ""
+            return (
+                f"trojan://{quote(secret, safe='')}@{link_host}:{port}"
+                "?security=none&type=tcp#MitmGUI"
+            )
+
+        return ""
+
+    def _resolve_link_host(self, host: str) -> str:
+        """Use the LAN IP for wildcard binds so the link works on a phone."""
+        if host in ("0.0.0.0", "::", "[::]"):
+            if self._lan_ip is None:
+                self._lan_ip = local_ip.get_local_ip() or "127.0.0.1"
+            host = self._lan_ip
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return host
+
+    def _copy_alt_link(self) -> None:
+        text = self._alt_link_edit.text()
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        self._alt_link_copy_btn.setText("Copied")
+        QTimer.singleShot(1200, self._reset_alt_link_copy_button)
+
+    def _reset_alt_link_copy_button(self) -> None:
+        try:
+            self._alt_link_copy_btn.setText("Copy")
+        except RuntimeError:
+            pass  # the dialog was closed in the meantime
+
+    def _generate_alt_secret(self) -> None:
+        if self._alt_protocol_combo.currentData() == "trojan":
+            self._alt_secret_edit.setText(secrets.token_urlsafe(18))
+        else:
+            self._alt_secret_edit.setText(str(uuid.uuid4()))
+
+    def _alt_protocol_config(self) -> tuple[str, str, int, str]:
+        """Read the alternate listener widgets, with safe fallbacks."""
+        protocol = self._alt_protocol_combo.currentData()
+        host = self._alt_host_edit.text().strip() or "127.0.0.1"
+        try:
+            port = int(self._alt_port_edit.text())
+        except ValueError:
+            port = 1080
+        secret = self._alt_secret_edit.text().strip()
+        return protocol, host, port, secret
+
+    @staticmethod
+    def _hosts_overlap(first: str, second: str) -> bool:
+        wildcards = {"", "0.0.0.0", "::", "[::]"}
+        if first in wildcards or second in wildcards:
+            return True
+        return first == second
 
     # ── Gateway Tab ──
 
@@ -593,6 +853,9 @@ class OptionsDialog(QDialog):
         except ValueError:
             errors.append("Listen port must be a valid number.")
 
+        if self._alt_enable_cb.isChecked():
+            errors.extend(self._validate_alt_protocol())
+
         if self._gw_manual_rb.isChecked():
             from urllib.parse import urlparse
 
@@ -604,6 +867,38 @@ class OptionsDialog(QDialog):
                 )
             elif not parsed.hostname or not parsed.port:
                 errors.append("Upstream proxy must include a host and port.")
+        return errors
+
+    def _validate_alt_protocol(self) -> list[str]:
+        """Validate the optional second listener."""
+        errors: list[str] = []
+        protocol, host, port, secret = self._alt_protocol_config()
+
+        try:
+            port = int(self._alt_port_edit.text())
+        except ValueError:
+            return ["Other protocol listen port must be a valid number."]
+        if not (1 <= port <= 65535):
+            return ["Other protocol listen port must be between 1 and 65535."]
+
+        try:
+            main_port = int(self._listen_port_edit.text())
+        except ValueError:
+            main_port = None
+        main_host = self._listen_host_edit.text().strip() or "127.0.0.1"
+        if main_port == port and self._hosts_overlap(main_host, host):
+            errors.append(
+                "The other protocol listener cannot share the main listener's address."
+            )
+
+        if protocol in ("vless", "vmess"):
+            try:
+                uuid.UUID(secret)
+            except ValueError:
+                errors.append(f"{protocol.upper()} requires a valid UUID.")
+        elif protocol == "trojan" and not secret:
+            errors.append("Trojan requires a password.")
+
         return errors
 
     def _validate_cert(self) -> list[str]:
@@ -745,6 +1040,13 @@ class OptionsDialog(QDialog):
         self._config.http2_enabled = self._http2_cb.isChecked()
         self._config.http3_enabled = self._http3_cb.isChecked()
         self._config.lazy_connections = self._lazy_connections_cb.isChecked()
+
+        protocol, alt_host, alt_port, alt_secret = self._alt_protocol_config()
+        self._config.alt_protocol_enabled = self._alt_enable_cb.isChecked()
+        self._config.alt_protocol = protocol
+        self._config.alt_protocol_host = alt_host
+        self._config.alt_protocol_port = alt_port
+        self._config.alt_protocol_secret = alt_secret
 
         # SendTo: filter empty rows (name or address blank = empty)
         sendto_entries = []
